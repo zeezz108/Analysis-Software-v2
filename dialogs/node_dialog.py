@@ -1273,6 +1273,8 @@ class NodeCreationDialog:
         p_not_like = cpe_filter.get("product_not_like")
         ru_cats = cpe_filter.get("ru_categories")
         ru_titles = cpe_filter.get("ru_title_like")
+        ru_not_titles = cpe_filter.get("ru_title_not_like")
+        ru_vendors = cpe_filter.get("ru_vendors")
         has_families = bool(families_map)
         is_multiple = config.get("multiple", False)
 
@@ -1305,9 +1307,12 @@ class NodeCreationDialog:
                         p_not_like = new_filter.get("product_not_like")
                         has_families = bool(families_map)
                         # Reload vendors
-                        new_vendors = self.db.get_vendors(part=part, vendors_filter=vendors_filter,
-                                                          ru_categories=ru_cats,
-                                      ru_title_like=ru_titles)
+                        new_vendors = self.db.get_vendors(
+                            part=part, vendors_filter=vendors_filter,
+                            ru_categories=ru_cats,
+                            ru_title_like=ru_titles,
+                            ru_title_not_like=ru_not_titles,
+                                      ru_vendors=ru_vendors)
                         vendor_cb.configure(values=new_vendors)
                         _clear_selection()
                         break
@@ -1502,7 +1507,10 @@ class NodeCreationDialog:
 
         # --- Загрузка вендоров ---
         vendors = self.db.get_vendors(part=part, vendors_filter=vendors_filter,
-                                      ru_categories=ru_cats)
+                                      ru_categories=ru_cats,
+                                      ru_title_like=ru_titles,
+                                      ru_title_not_like=ru_not_titles,
+                                      ru_vendors=ru_vendors)
         vendor_cb.configure(values=vendors)
 
         def _on_vendor(*_):
@@ -1528,7 +1536,9 @@ class NodeCreationDialog:
                 products = self.db.get_products(vendor, part=part,
                                                  product_like=p_like, product_not_like=p_not_like,
                                                  ru_categories=ru_cats,
-                                                 ru_title_like=ru_titles)
+                                                 ru_title_like=ru_titles,
+                                                 ru_title_not_like=ru_not_titles,
+                                      ru_vendors=ru_vendors)
                 product_cb.configure(values=products)
                 product_cnt.configure(text=f"{len(products)} продуктов")
                 _show_step(product_f)

@@ -164,10 +164,24 @@ _STORAGE_CPE_FILTER = {
                          "ethernet_converged", "ethernet_controller",
                          "ethernet_network", "lapkc", "m10jnp"]}
 
+# Категории реестра засорены: в «Накопителях» и «Системах хранения» лежат
+# серверы Shvacher, контроллеры СХД и системы видеонаблюдения CARVIS —
+# последние попали туда потому, что в наименовании есть «HDD».
+# Отбираем по признакам накопителя и выбрасываем всё, что накопителем
+# не является: стойку СХД или сервер выбрать как диск узла нельзя.
+_STORAGE_RU_TITLE_LIKE = ["накопител", "ssd", "hdd", "запоминающ",
+                          "жестк", "жёстк", "устройство хранения", "диск"]
+_STORAGE_RU_TITLE_NOT_LIKE = ["видеонаблюден", "видеоаналитик",
+                              "терминал сбора", "сервер ",
+                              "машина вычислительная", "контроллер",
+                              "система хранения данных"]
+
 _STORAGE_TAB = {
     "title": "Накопители данных", "method": "get_storage_devices", "var_name": "hdd",
     "cpe_filter": dict(_STORAGE_CPE_FILTER,
-                       ru_categories=["Накопители", "Системы хранения"]),
+                       ru_categories=["Накопители", "Системы хранения"],
+                       ru_title_like=_STORAGE_RU_TITLE_LIKE,
+                       ru_title_not_like=_STORAGE_RU_TITLE_NOT_LIKE),
     "prefix": "HDD/SSD"}
 
 # --- Сетевые адаптеры ---
@@ -200,13 +214,29 @@ _CHIPSET_TAB = {
     "prefix": "Чипсет"}
 
 # --- Клиентские ОС ---
+# Что в категории «ОС Linux» операционной системой не является:
+# драйверы и модули ядра, средства настройки и управления, переводчики,
+# мобильные приложения, облачные платформы, SDN-контроллер RunOS
+_OS_RU_TITLE_NOT_LIKE = [
+    "драйвер", "модуль ядра", "мобильное приложение", "облачная платформа",
+    "переводчик", "словар", "программа контроля", "программа моделирования",
+    "комплекс программных средств", "система обнаружения", "контроллер",
+    "средой виртуализации", "средствами виртуализации", "remoteapp",
+    "endpoint client", "средство автоматизированной", "резервного копирования",
+    "for linux", "для ос ", "на базе операционной", "cross-border",
+    "Сross-border", "it-переводчик"]
+
 _CLIENT_OS_TAB = {
     "title": "Операционные системы", "method": "get_client_operating_systems", "var_name": "os",
     "cpe_filter": {"part": "o", "ru_categories": ["ОС Linux"],
                    # В реестре категория засорена прикладным ПО, поэтому
-                   # дополнительно отбираем по наименованию
+                   # дополнительно отбираем по наименованию. Одного признака
+                   # ОС мало: «Драйвер ... для ОС Ubuntu», «IT-переводчик
+                   # Astra Linux» и «PROMT ... (for Linux)» тоже его содержат,
+                   # хотя операционными системами не являются
                    "ru_title_like": ["ОС ", "Операционная", "операционная",
                                      "Linux", "OS"],
+                   "ru_title_not_like": _OS_RU_TITLE_NOT_LIKE,
                    "vendors": ["microsoft", "canonical", "redhat", "fedoraproject",
                                              "debian", "apple", "opensuse", "suse", "linux"],
                    "families": {
@@ -266,6 +296,14 @@ _APP_SOFTWARE_TAB = {
     "cpe_filter": {"part": "a",
                    "ru_categories": ["Прикладное ПО", "Корпоративное ПО",
                                      "Отраслевое ПО"],
+                   # В трёх категориях реестра 7 372 производителя, и список
+                   # такой длины интерфейс не открывает. Оставляем узнаваемых
+                   # и распространённых — так же, как `vendors` ограничивает
+                   # зарубежных десятком известных имён
+                   "ru_vendors": ["1С-СОФТ", "ЯНДЕКС", "КОНСУЛЬТАНТ ПЛЮС",
+                                  "ПФ СКБ КОНТУР", "ДИАСОФТ", "Ростелеком",
+                                  "АСКОН-СИСТЕМЫ ПРОЕКТИРОВАНИЯ", "СБЕРТЕХ",
+                                  "ЭОС Софт", "КОРПОРАЦИЯ ГАЛАКТИКА"],
                    "vendors": [
                        # Офисное/продуктивность
                        "microsoft", "libreoffice", "adobe",
@@ -644,7 +682,9 @@ NODE_CONFIG = {
             {"title": "Накопители данных", "method": "get_storage_devices",
              "var_name": "server_storage",
              "cpe_filter": dict(_STORAGE_CPE_FILTER,
-                                ru_categories=["Накопители", "Системы хранения"]),
+                                ru_categories=["Накопители", "Системы хранения"],
+                                ru_title_like=_STORAGE_RU_TITLE_LIKE,
+                                ru_title_not_like=_STORAGE_RU_TITLE_NOT_LIKE),
              "prefix": "HDD/SSD"},
             {"title": "Сетевые адаптеры", "method": "get_network_cards",
              "var_name": "server_nic",
@@ -762,7 +802,9 @@ NODE_CONFIG = {
             {"title": "Диски/Хранилище", "method": "get_server_storage",
              "var_name": "server_storage", "multiple": True,
              "cpe_filter": dict(_STORAGE_CPE_FILTER,
-                                ru_categories=["Накопители", "Системы хранения"]),
+                                ru_categories=["Накопители", "Системы хранения"],
+                                ru_title_like=_STORAGE_RU_TITLE_LIKE,
+                                ru_title_not_like=_STORAGE_RU_TITLE_NOT_LIKE),
              "prefix": "HDD/SSD"},
             {"title": "Сетевые карты", "method": "get_network_cards",
              "var_name": "server_nics", "multiple": True,
