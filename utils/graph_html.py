@@ -16,8 +16,9 @@
 from __future__ import annotations
 
 import html
+import json
 from collections import defaultdict
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Tuple
 
 __all__ = ["build_graph_html", "LEVEL_ORDER_ROWS"]
 
@@ -38,15 +39,25 @@ LEVEL_TITLES = {
     "a": "Аппаратный", "h": "Пользовательский",
 }
 
+# Подписи колонок. Полные названия уровней не помещаются в колонку —
+# «Разграничение доступа» шире её, и соседние заголовки слипаются.
+# Короткие — те же, что в паспорте безопасности: доступ, файлы, процессы.
+LEVEL_SHORT = {
+    "w": "Доступ", "p": "Файлы", "v": "Процессы",
+}
+
 LEVEL_COLORS = {
     "ω": "#B45309", "f": "#0E7490", "z": "#0891B2", "l": "#0D9488",
     "t": "#4D7C0F", "d": "#A16207", "r": "#C2410C", "q": "#B91C1C",
-    "i": "#6D28D9", "w": "#7C3AED", "p": "#8B5CF6", "v": "#A78BFA",
+    "i": "#6D28D9", "w": "#7C3AED", "p": "#8B5CF6", "v": "#7E22CE",
     "a": "#475569", "h": "#0F766E",
 }
 
-ROUTE_COLORS = ["#D97706", "#2563EB", "#7C3AED", "#BE123C",
-                "#059669", "#DB2777"]
+# Цвета маршрутов УБИ. Синего здесь нет намеренно: синим нарисованы
+# связи между узлами, и маршрут такого же оттенка сливался с ними —
+# казалось, что к маршруту примешан посторонний кусок.
+ROUTE_COLORS = ["#D97706", "#BE123C", "#7C3AED", "#059669",
+                "#DB2777", "#B45309"]
 
 # Геометрия SVG. Все размеры удвоены относительно первой версии: на схеме
 # из двух сотен вершин подписи при вписывании в окно оказывались нечитаемо
@@ -172,6 +183,22 @@ def _esc(text: str) -> str:
     return html.escape(str(text), quote=True)
 
 
+def _ident_size(identifier: str) -> int:
+    """Размер шрифта идентификатора внутри кружка.
+
+    У точек входа идентификатор длинный — «f1.1.1/а14.1», — и обычным
+    кеглем он вылезает за окружность. Подбираем размер так, чтобы строка
+    уместилась в диаметр; ширина знака у Segoe UI около 0,55 кегля.
+    """
+    length = max(1, len(identifier))
+    return max(8, min(19, int((V_RAD * 2 - 10) / (length * 0.55))))
+
+
+def _ident_y(identifier: str) -> int:
+    """Базовая линия идентификатора — по центру кружка при любом кегле."""
+    return _ident_size(identifier) // 2 + 1
+
+
 def _clean(name: str) -> str:
     """Убирает служебный CPE-суффикс «||vendor|product|version».
 
@@ -182,6 +209,7 @@ def _clean(name: str) -> str:
 
 def _orthogonal_path(start: Tuple[int, int], end: Tuple[int, int],
                      channel_use: Dict[Tuple[int, int], int],
+                     channel_total: Dict[Tuple[int, int], int],
                      wide: bool = False) -> str:
     """Строит ортогональный маршрут ребра: горизонталь — вертикаль — горизонталь.
 
@@ -197,6 +225,8 @@ def _orthogonal_path(start: Tuple[int, int], end: Tuple[int, int],
         start: координаты вершины-источника
         end: координаты вершины-цели
         channel_use: счётчик занятости каналов, общий на всю схему
+        channel_total: сколько рёбер всего придётся на каждый канал —
+            по нему дорожки раздаются так, чтобы линии не сливались
         wide: шире разносить — для заметных линий между узлами и маршрутов
 
     Returns:
@@ -216,12 +246,24 @@ def _orthogonal_path(start: Tuple[int, int], end: Tuple[int, int],
         step = gap if x2 > x1 else -gap
         return f"M{x1 + step},{y1} L{x2 - step},{y2}"
 
-    # Разные колонки: вертикальный канал между ними
+    # Разные колонки: вертикальный канал между ними.
+    #
+    # Каждому ребру достаётся собственная дорожка внутри канала. Раньше
+    # дорожек было семь и они шли по кругу, поэтому в плотных местах
+    # десятки линий ложились одна на другую и читались как одна широкая
+    # шина — разобрать, что с чем соединено, было нельзя. Теперь дорожки
+    # раздаются по числу рёбер в канале: сколько линий, столько и мест.
     key = (round(min(x1, x2)), round(max(x1, x2)))
     slot = channel_use[key]
     channel_use[key] += 1
+    total = max(1, channel_total.get(key, 1))
     spread = 30 if wide else 16
-    offset = ((slot % 7) - 3) * spread
+
+    # Ширина канала ограничена расстоянием между колонками: если линий
+    # больше, чем помещается, они уплотняются, но всё равно не сливаются
+    room = max(40.0, abs(x2 - x1) - 2 * gap - 24)
+    step = min(float(spread), room / total)
+    offset = (slot - (total - 1) / 2) * step
 
     sx = x1 + gap if x2 > x1 else x1 - gap
     ex = x2 - gap if x2 > x1 else x2 + gap
@@ -245,31 +287,25 @@ def _orthogonal_path(start: Tuple[int, int], end: Tuple[int, int],
 
 
 def build_graph_html(graph, board,
-                     routes: Optional[Sequence[Tuple[str, List[str]]]] = None,
                      title: str = "Общий граф угроз",
                      standalone: bool = True) -> str:
     """Собирает самостоятельную HTML-страницу с графом угроз.
 
+    Маршруты УБИ страница считает сама: внутрь вкладывается список
+    смежности, а волновой алгоритм повторён на JavaScript. Поэтому точку
+    входа и цель можно выбирать прямо в браузере, не возвращаясь
+    в приложение и не перестраивая файл.
+
     Args:
         graph: TopologyGraph — граф компонентов всей топологии
         board: схема сети (нужен порядок узлов и их имена)
-        routes: маршруты вида [("χ1", [id вершин]), …] для наложения
         title: заголовок страницы
+        standalone: целая страница (True) или фрагмент для встраивания
 
     Returns:
         Готовый HTML одной строкой
     """
     pos, blocks, (width, height) = _layout(graph, board)
-    routes = list(routes or [])
-
-    route_of_edge: Dict[Tuple[str, str], int] = {}
-    route_of_vertex: Dict[str, List[int]] = defaultdict(list)
-    for number, (_name, path) in enumerate(routes):
-        for step, vid in enumerate(path):
-            route_of_vertex[vid].append(number)
-            if step:
-                route_of_edge[(path[step - 1], vid)] = number
-                route_of_edge[(vid, path[step - 1])] = number
 
     parts: List[str] = []
 
@@ -284,13 +320,37 @@ def build_graph_html(graph, board,
             parts.append(
                 f'<text class="lvl" x="{hx}" y="{hy}" '
                 f'fill="{LEVEL_COLORS.get(lvl, "#64748B")}">'
-                f'{_esc(LEVEL_TITLES.get(lvl, lvl))}</text>')
+                f'{_esc(LEVEL_SHORT.get(lvl, LEVEL_TITLES.get(lvl, lvl)))}</text>')
 
     # --- Рёбра ---
     drawn = set()
-    edges_intra, edges_cross, edges_route = [], [], []
+    edges_intra, edges_cross = [], []
     channel_use: Dict[Tuple[int, int], int] = defaultdict(int)
 
+    # Сначала считаем, сколько рёбер придётся на каждый вертикальный канал:
+    # без этого нельзя раздать каждой линии свою дорожку, а без дорожек
+    # линии в плотных местах сливаются в одну широкую полосу
+    channel_total: Dict[Tuple[int, int], int] = defaultdict(int)
+    counted = set()
+    for source, targets in graph.adjacency.items():
+        if source not in pos:
+            continue
+        for target in targets:
+            if target not in pos:
+                continue
+            key = (source, target) if source < target else (target, source)
+            if key in counted:
+                continue
+            counted.add(key)
+            x1, _y1 = pos[source]
+            x2, _y2 = pos[target]
+            if abs(x1 - x2) >= 4:
+                channel_total[(round(min(x1, x2)), round(max(x1, x2)))] += 1
+
+    # Каждое ребро получает имена концов. Маршрут в браузере не рисуется
+    # заново — страница находит уже готовые пути по этим именам и копирует
+    # их в верхний слой. Иначе пришлось бы повторять на JavaScript всю
+    # ортогональную разводку с распределением по каналам.
     for source, targets in graph.adjacency.items():
         if source not in pos:
             continue
@@ -303,23 +363,18 @@ def build_graph_html(graph, board,
                 continue
             drawn.add(key)
 
-            route = route_of_edge.get((source, target))
             crosses = graph.vertices[target].node_id != node_a
             path = _orthogonal_path(pos[source], pos[target], channel_use,
-                                    wide=crosses or route is not None)
-
-            if route is not None:
-                colour = ROUTE_COLORS[route % len(ROUTE_COLORS)]
-                edges_route.append(
-                    f'<path d="{path}" stroke="{colour}" stroke-width="8"/>')
-            elif crosses:
-                edges_cross.append(f'<path d="{path}" class="cross"/>')
-            else:
-                edges_intra.append(f'<path d="{path}" class="intra"/>')
+                                    channel_total, wide=crosses)
+            svg_edge = (f'<path d="{path}" class="{{cls}}" '
+                        f'data-a="{_esc(key[0])}" data-b="{_esc(key[1])}"/>')
+            (edges_cross if crosses else edges_intra).append(
+                svg_edge.format(cls="cross" if crosses else "intra"))
 
     parts.append(f'<g id="intra">{"".join(edges_intra)}</g>')
     parts.append(f'<g id="cross">{"".join(edges_cross)}</g>')
-    parts.append(f'<g id="routes">{"".join(edges_route)}</g>')
+    # Слой подсветки маршрута заполняет браузер
+    parts.append('<g id="routes"></g>')
 
     # --- Вершины ---
     nodes_svg = []
@@ -328,14 +383,12 @@ def build_graph_html(graph, board,
         level = "ω" if vertex.is_entry_point else vertex.level_code
         colour = LEVEL_COLORS.get(level, "#64748B")
         transit_only = vertex.is_transit and not vertex.is_target
-        marks = "".join(f"({routes[n][0]}.{routes[n][1].index(vid) + 1})"
-                        for n in route_of_vertex.get(vid, []))
-        classes = "v" + (" on-route" if vid in route_of_vertex else "")
         clean = _clean(vertex.name)
         label = clean if len(clean) <= 26 else clean[:25] + "…"
 
         nodes_svg.append(
-            f'<g class="{classes}" data-id="{_esc(vid)}" '
+            f'<g class="v" data-id="{_esc(vid)}" '
+            f'data-nid="{_esc(vertex.node_id)}" '
             f'data-node="{_esc(vertex.node_name)}" '
             f'data-name="{_esc(clean)}" '
             f'data-ident="{_esc(vertex.identifier)}" '
@@ -345,33 +398,37 @@ def build_graph_html(graph, board,
             f'transform="translate({x},{y})">'
             f'<circle r="{V_RAD}" fill="#FFFFFF" stroke="{colour}" '
             f'stroke-width="4.6"{" stroke-dasharray=\"5 3\"" if transit_only else ""}/>'
-            f'<text class="ident" y="8">{_esc(vertex.identifier[:8])}</text>'
+            f'<text class="ident" y="{_ident_y(vertex.identifier)}" '
+            f'font-size="{_ident_size(vertex.identifier)}">'
+            f'{_esc(vertex.identifier)}</text>'
             f'<text class="name" y="{V_RAD + 30}">{_esc(label)}</text>'
-            + (f'<text class="chi" y="{V_RAD + 54}">{_esc(marks)}</text>' if marks else "")
+            + f'<text class="chi" y="{V_RAD + 54}"></text>'
             + f'<title>{_esc(vertex.node_name)} · {_esc(clean)}\n'
               f'{_esc(vertex.identifier)} · {_esc(vertex.role)}</title>'
             f'</g>')
     parts.append(f'<g id="nodes">{"".join(nodes_svg)}</g>')
 
-    # --- Список маршрутов ---
-    route_items = "".join(
-        f'<li><span class="dot" style="background:'
-        f'{ROUTE_COLORS[i % len(ROUTE_COLORS)]}"></span>'
-        f'<b>{_esc(name)}</b> — {len(path)} шагов, до '
-        f'{_esc(graph.vertices[path[-1]].node_name)} · '
-        f'{_esc(graph.vertices[path[-1]].name)}</li>'
-        for i, (name, path) in enumerate(routes) if path)
-
     stats = (f'узлов {len(blocks)} · вершин {len(graph.vertices)} · '
              f'рёбер {graph.edge_count}')
+
+    # Граф для страницы: волновой алгоритм считается в браузере, поэтому
+    # список смежности нужен целиком. Ключи короткие — на двух сотнях
+    # вершин длинные имена полей заметно раздувают файл.
+    data = {
+        "adj": {vid: [t for t in targets if t in pos]
+                for vid, targets in graph.adjacency.items() if vid in pos},
+        "ent": [[vid, f"{graph.vertices[vid].node_name} · "
+                      f"{_clean(graph.vertices[vid].name)}"]
+                for vid in graph.entry_points if vid in pos],
+        "col": ROUTE_COLORS,
+    }
 
     template = _PAGE if standalone else _FRAGMENT
     return template.format(
         title=_esc(title), stats=_esc(stats),
         width=width, height=height,
         svg="".join(parts),
-        routes_block=(f'<h3>Маршруты УБИ</h3><ul class="routes">{route_items}</ul>'
-                      if route_items else ""),
+        graph_data=json.dumps(data, ensure_ascii=False, separators=(",", ":")),
     )
 
 
@@ -403,7 +460,16 @@ button {{ font:inherit; font-size:13px; padding:4px 12px; cursor:pointer;
   border:1px solid var(--rule); border-radius:6px;
   background:var(--surface); color:var(--ink); }}
 button:hover {{ border-color:var(--accent); }}
-main {{ display:flex; height:calc(100vh - 49px); }}
+#bar {{ display:flex; align-items:center; gap:10px; flex-wrap:wrap;
+  padding:8px 18px; background:var(--surface);
+  border-bottom:1px solid var(--rule); }}
+#bar label {{ color:var(--ink); }}
+select {{ font:inherit; font-size:13px; padding:4px 8px; max-width:420px;
+  border:1px solid var(--rule); border-radius:6px;
+  background:var(--surface); color:var(--ink); }}
+select:hover {{ border-color:var(--accent); }}
+.muted {{ color:var(--muted); }}
+main {{ display:flex; height:calc(100vh - 92px); }}
 #stage {{ flex:1; overflow:hidden; cursor:grab; background:var(--paper); }}
 #stage.drag {{ cursor:grabbing; }}
 aside {{ width:320px; border-left:1px solid var(--rule);
@@ -415,6 +481,11 @@ aside dt {{ font-size:11px; color:var(--muted); margin-top:9px; }}
 aside dd {{ margin:2px 0 0; font-size:13px; word-break:break-word; }}
 .routes {{ list-style:none; padding:0; margin:0; font-size:12.5px; }}
 .routes li {{ padding:5px 0; border-bottom:1px solid var(--rule); }}
+.routes li.pick {{ cursor:pointer; padding-left:6px; border-radius:5px; }}
+.routes li.pick:hover {{ background:#EFF4F6; }}
+.routes li.pick.on {{ background:#E4EEF1; font-weight:600;
+  box-shadow:inset 3px 0 0 var(--accent); }}
+.routes li.hint {{ border:0; font-size:11.5px; padding-top:8px; }}
 .dot {{ display:inline-block; width:9px; height:9px; border-radius:50%;
   margin-right:7px; vertical-align:middle; }}
 svg {{ display:block; }}
@@ -424,10 +495,16 @@ svg {{ display:block; }}
 .block-title {{ font-size:28px; font-weight:600; fill:var(--ink); }}
 .lvl {{ font-size:22px; font-weight:700; text-anchor:middle;
   letter-spacing:.02em; }}
-.intra {{ fill:none; stroke:var(--faint); stroke-width:1.8;
+/* Линии чёрные: серые на светлом фоне почти не читались, а разобрать
+   схему нужно именно по связям. Связи между узлами — синие и толще:
+   это единственные рёбра, выводящие угрозу за пределы узла. */
+.intra {{ fill:none; stroke:#111827; stroke-width:1.5; opacity:.85;
   stroke-linejoin:round; stroke-linecap:round; }}
 .cross {{ fill:none; stroke:#1D4ED8; stroke-width:5.2;
   stroke-linejoin:round; stroke-linecap:round; }}
+/* Связи выбранной вершины — красным, как на схеме ЭМВОС */
+.intra.hot, .cross.hot {{ stroke:#DC2626 !important; stroke-width:4;
+  opacity:1; }}
 .ident {{ font-size:19px; font-weight:600; text-anchor:middle; fill:var(--ink); }}
 .name {{ font-size:21px; text-anchor:middle; fill:var(--muted); }}
 .chi {{ font-size:20px; font-weight:700; text-anchor:middle; fill:#B45309; }}
@@ -443,9 +520,13 @@ _BODY = """<header>
   <h1>{title}</h1><span class="stats">{stats}</span>
   <label><input type="checkbox" id="ti" checked> связи внутри узлов</label>
   <label><input type="checkbox" id="tc" checked> связи между узлами</label>
-  <button id="fit">Вписать</button><button id="reset">Сбросить выделение</button>
-  <span class="stats">колесо — масштаб, перетаскивание — панорама</span>
+  <button id="fit">Вписать</button><button id="reset">Сбросить</button>
 </header>
+<div id="bar">
+  <label for="entry">Маршрут из точки входа ω:</label>
+  <select id="entry"><option value="">— не показывать —</option></select>
+  <span id="hint" class="stats">выберите точку входа, затем щёлкните вершину — построится маршрут до неё</span>
+</div>
 <main>
   <div id="stage">
     <svg id="svg" width="100%" height="100%" viewBox="0 0 {width} {height}">
@@ -454,14 +535,21 @@ _BODY = """<header>
   </div>
   <aside>
     <h3>Компонент</h3>
-    <dl id="info"><dd style="color:var(--muted)">Щёлкните вершину графа</dd></dl>
-    {routes_block}
+    <dl id="info"><dd class="muted">Щёлкните вершину графа</dd></dl>
+    <h3>Маршруты УБИ</h3>
+    <ul class="routes" id="routelist"><li class="muted">Точка входа не выбрана</li></ul>
   </aside>
 </main>
 <script>
+const G = {graph_data};
 const svg=document.getElementById('svg'), world=document.getElementById('world'),
-      stage=document.getElementById('stage'), info=document.getElementById('info');
+      stage=document.getElementById('stage'), info=document.getElementById('info'),
+      routeLayer=document.getElementById('routes'),
+      routeList=document.getElementById('routelist'),
+      entrySel=document.getElementById('entry');
 const W={width}, H={height};
+
+/* ---------- панорама и масштаб ---------- */
 let s=1, tx=0, ty=0;
 function apply(){{ world.setAttribute('transform',
   'translate('+tx+','+ty+') scale('+s+')'); }}
@@ -484,10 +572,10 @@ stage.addEventListener('wheel', e=>{{ e.preventDefault();
   const k=e.deltaY<0?1.12:1/1.12, ns=Math.max(0.05,Math.min(8,s*k));
   tx=mx-(mx-tx)*(ns/s); ty=my-(my-ty)*(ns/s); s=ns; apply(); }}, {{passive:false}});
 
-let drag=null;
+let drag=null, moved=false;
 stage.addEventListener('mousedown', e=>{{ drag={{x:e.clientX-tx,y:e.clientY-ty}};
-  stage.classList.add('drag'); }});
-window.addEventListener('mousemove', e=>{{ if(!drag) return;
+  moved=false; stage.classList.add('drag'); }});
+window.addEventListener('mousemove', e=>{{ if(!drag) return; moved=true;
   tx=e.clientX-drag.x; ty=e.clientY-drag.y; apply(); }});
 window.addEventListener('mouseup', ()=>{{ drag=null; stage.classList.remove('drag'); }});
 
@@ -496,19 +584,198 @@ document.getElementById('ti').onchange=e=>
 document.getElementById('tc').onchange=e=>
   document.getElementById('cross').style.display=e.target.checked?'':'none';
 
+/* ---------- индексы ---------- */
 const verts=[...document.querySelectorAll('.v')];
-function clearSel(){{ verts.forEach(v=>v.classList.remove('sel','dim'));
-  document.querySelectorAll('#intra path,#cross path').forEach(l=>l.classList.remove('dim')); }}
-document.getElementById('reset').onclick=()=>{{ clearSel();
-  info.innerHTML='<dd style="color:var(--muted)">Щёлкните вершину графа</dd>'; }};
+const vertOf={{}}, chiOf={{}};
+verts.forEach(v=>{{ vertOf[v.dataset.id]=v;
+  chiOf[v.dataset.id]=v.querySelector('.chi'); }});
 
+/* Пути рёбер, по паре концов. Маршрут не рисуется заново: страница
+   находит готовый путь и копирует его в верхний слой — так подсветка
+   ложится ровно на линию и не требует повторять разводку каналов. */
+const edgeOf={{}};
+[...document.querySelectorAll('#intra path,#cross path')].forEach(p=>{{
+  edgeOf[p.dataset.a+'\u0000'+p.dataset.b]=p;
+}});
+function edgeBetween(a,b){{
+  return edgeOf[a+'\u0000'+b] || edgeOf[b+'\u0000'+a];
+}}
+
+/* ---------- волновой алгоритм (алгоритм Ли) ---------- */
+/* Тот же обход, что в models/wave.py: фронт волны шаг за шагом, у каждой
+   вершины запоминаются все предшественники на кратчайшем пути. */
+function propagate(entry){{
+  const dist={{}}, preds={{}};
+  dist[entry]=0; preds[entry]=[];
+  let frontier=[entry];
+  while(frontier.length){{
+    const next=[];
+    for(const v of frontier){{
+      const d=dist[v]+1;
+      for(const t of (G.adj[v]||[])){{
+        if(!(t in dist)){{ dist[t]=d; preds[t]=[v]; next.push(t); }}
+        else if(dist[t]===d){{ preds[t].push(v); }}
+      }}
+    }}
+    frontier=next;
+  }}
+  return {{dist:dist, preds:preds}};
+}}
+function restoreRoute(field, target){{
+  if(!(target in field.dist)) return [];
+  const path=[target]; let cur=target;
+  while(field.preds[cur] && field.preds[cur].length){{
+    cur=field.preds[cur][0]; path.push(cur);
+  }}
+  return path.reverse();
+}}
+
+/* ---------- отрисовка маршрутов ---------- */
+let field=null, entryId='', selected='';
+
+function clearRoutes(){{
+  routeLayer.replaceChildren();
+  document.body.classList.remove('solo');
+  verts.forEach(v=>{{ v.classList.remove('on-route', 'dim');
+    chiOf[v.dataset.id].textContent=''; }});
+  allEdges.forEach(e=>e.classList.remove('dim'));
+}}
+
+/* Номер маршрута, выбранного в списке. Когда задан, на схеме остаётся
+   только он: на восьми узлах маршрутов бывает под десяток, и вместе они
+   закрывают половину схемы — разобрать отдельный путь становится нельзя. */
+let soloRoute=null;
+
+function drawRoutes(routes){{
+  clearRoutes();
+  const marks={{}};
+  const shown = (soloRoute===null) ? routes
+                                   : routes.filter((_r,i)=>i===soloRoute);
+
+  /* Когда выбран один маршрут, остальную схему приглушаем: иначе путь
+     теряется среди пяти сотен рёбер, а ради того его и выбирали */
+  const solo = soloRoute!==null;
+  document.body.classList.toggle('solo', solo);
+  const onPath = new Set();
+  if(solo) shown.forEach(r=>r.path.forEach(vid=>onPath.add(vid)));
+  shown.forEach((r)=>{{
+    const i = routes.indexOf(r);
+    const colour=G.col[i % G.col.length];
+    r.path.forEach((vid,step)=>{{
+      (marks[vid]=marks[vid]||[]).push('('+r.name+'.'+(step+1)+')');
+      vertOf[vid].classList.add('on-route');
+      if(step){{
+        const edge=edgeBetween(r.path[step-1], vid);
+        if(edge){{ const copy=edge.cloneNode();
+          copy.removeAttribute('class');
+          copy.setAttribute('stroke', colour);
+          copy.setAttribute('stroke-width', '8');
+          routeLayer.appendChild(copy); }}
+      }}
+    }});
+  }});
+  for(const vid in marks) chiOf[vid].textContent=marks[vid].join('');
+
+  if(solo){{
+    verts.forEach(v=>{{
+      if(!onPath.has(v.dataset.id)) v.classList.add('dim');
+    }});
+    allEdges.forEach(e=>{{
+      // ребро остаётся ярким, только если оба его конца на маршруте
+      if(!(onPath.has(e.dataset.a) && onPath.has(e.dataset.b)))
+        e.classList.add('dim');
+    }});
+  }}
+
+  routeList.innerHTML = routes.length ? routes.map((r,i)=>{{
+    const last=vertOf[r.path[r.path.length-1]].dataset;
+    const on = (soloRoute===i) ? ' class="pick on"' : ' class="pick"';
+    return '<li'+on+' data-route="'+i+'">'
+      + '<span class="dot" style="background:'+G.col[i % G.col.length]+
+      '"></span><b>'+r.name+'</b> — '+r.path.length+' шагов, до '+
+      esc(last.node)+' · '+esc(last.name)+'</li>';
+  }}).join('')
+    + (routes.length>1 ? '<li class="muted hint">'
+        + (soloRoute===null ? 'щёлкните маршрут, чтобы оставить только его'
+                            : 'щёлкните ещё раз, чтобы показать все')
+        + '</li>' : '')
+    : '<li class="muted">Маршрут не найден</li>';
+
+  routeList.querySelectorAll('.pick').forEach(item=>{{
+    item.onclick = ()=>{{
+      const number = Number(item.dataset.route);
+      soloRoute = (soloRoute===number) ? null : number;
+      drawRoutes(routes);
+    }};
+  }});
+}}
+
+function esc(t){{ const d=document.createElement('div');
+  d.textContent=t; return d.innerHTML; }}
+
+/* Без выбранной цели показываем по одному маршруту на узел — до самой
+   дальней его вершины, в порядке удаления от точки входа. Это те же
+   χ1…χN, что на эталонной схеме. */
+function autoRoutes(){{
+  const deepest={{}};
+  for(const vid in field.dist){{
+    const nid=vertOf[vid].dataset.nid;
+    if(vid===entryId) continue;
+    if(!(nid in deepest) || field.dist[vid]>field.dist[deepest[nid]])
+      deepest[nid]=vid;
+  }}
+  const targets=Object.values(deepest).sort((a,b)=>field.dist[a]-field.dist[b]);
+  return targets.map((t,i)=>({{name:'χ'+(i+1), path:restoreRoute(field,t)}}))
+                .filter(r=>r.path.length>1);
+}}
+
+function refresh(){{
+  soloRoute=null;      // новая точка входа или цель — маршруты другие
+  if(!field){{ clearRoutes();
+    routeList.innerHTML='<li class="muted">Точка входа не выбрана</li>';
+    return; }}
+  if(selected && selected in field.dist && selected!==entryId){{
+    drawRoutes([{{name:'χ1', path:restoreRoute(field, selected)}}]);
+  }} else {{
+    drawRoutes(autoRoutes());
+  }}
+}}
+
+/* ---------- выбор точки входа ---------- */
+G.ent.forEach(e=>{{ const o=document.createElement('option');
+  o.value=e[0]; o.textContent=e[1]; entrySel.appendChild(o); }});
+entrySel.onchange=()=>{{ entryId=entrySel.value;
+  field=entryId?propagate(entryId):null; refresh(); }};
+
+/* ---------- выбор вершины ---------- */
+function clearSel(){{ verts.forEach(v=>v.classList.remove('sel'));
+  allEdges.forEach(e=>e.classList.remove('hot')); }}
+
+/* Связи выбранной вершины — красным: на схеме в тысячу рёбер иначе
+   не видно, с чем именно соединён компонент */
+const allEdges=[...document.querySelectorAll('#intra path,#cross path')];
+function highlightEdges(id){{
+  allEdges.forEach(e=>{{
+    e.classList.toggle('hot', e.dataset.a===id || e.dataset.b===id);
+  }});
+}}
 verts.forEach(v=>v.addEventListener('click', ev=>{{ ev.stopPropagation();
+  if(moved) return;
   clearSel(); v.classList.add('sel');
+  selected=v.dataset.id;
+  highlightEdges(selected);
   const d=v.dataset, rows=[['Узел',d.node],['Идентификатор',d.ident],
     ['Наименование',d.name],['Уровень',d.level],['Роль',d.role||'—'],
     ['Тип',d.type]];
-  info.innerHTML=rows.map(r=>'<dt>'+r[0]+'</dt><dd>'+r[1]+'</dd>').join('');
+  if(field) rows.push(['Шагов от ω',
+    (d.id in field.dist)?field.dist[d.id]:'не достижимо']);
+  info.innerHTML=rows.map(r=>'<dt>'+esc(r[0])+'</dt><dd>'+esc(String(r[1]))+'</dd>').join('');
+  refresh();
 }}));
+
+document.getElementById('reset').onclick=()=>{{ clearSel(); selected='';
+  info.innerHTML='<dd class="muted">Щёлкните вершину графа</dd>'; refresh(); }};
+
 start();
 </script>
 """
