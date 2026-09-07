@@ -781,6 +781,165 @@ class ThreatGraphBuilder:
                 if fs:
                     self._add_edge(uv.id, fs.id, [ThreatType.CO])
 
+        # === 14. Замыкание пропусков до эталонного графа ===
+        self._close_gaps()
+
+    def _close_gaps(self):
+        """Достраивает связи, которых не хватает до эталонного графа.
+
+        На эталоне Grafy_1_ARM.jpg связен весь узел: стек ЭМВОС идёт
+        сплошной цепочкой ω → f → z → l → t → d → r → q, все драйверы
+        i₁…i₇ сходятся к моделям разграничения доступа w₁, а железо и
+        периферия подключены к аппаратному уровню.
+
+        Правила выше строят связи по смыслу («IPv4 → драйвер Ethernet»,
+        «GPU → драйвер GPU») и покрывают не всё: если у узла нет уровня
+        представления, приложения остаются без входящих рёбер; драйверы
+        видеокарты и накопителя замыкаются сами на себя, а периферия
+        повисает, когда на узле не заведено ни одного приложения.
+        Такие компоненты выпадали из анализа — до них не доходила угроза.
+
+        Здесь пропуски закрываются: каждое звено цепочки соединяется
+        со следующим присутствующим уровнем, а всё, что осталось без
+        единой связи, подключается к ближайшему осмысленному соседу.
+        """
+        incoming = {edge.target_id for edge in self.edges}
+        outgoing = {edge.source_id for edge in self.edges}
+        connected = incoming | outgoing
+
+        def by_level(level: GraphLevel) -> List[GraphVertex]:
+            return [v for v in self.vertices if v.level == level]
+
+        # --- 1. Стек ЭМВОС сплошной цепочкой ---
+        # Уровни, которых у узла нет, просто пропускаются: связь идёт
+        # к следующему имеющемуся, иначе цепочка рвётся
+        chain = [GraphLevel.ENTRY_POINT, GraphLevel.PHYSICAL,
+                 GraphLevel.DATA_LINK, GraphLevel.NETWORK,
+                 GraphLevel.TRANSPORT, GraphLevel.SESSION,
+                 GraphLevel.PRESENTATION, GraphLevel.APPLICATION]
+        present = [level for level in chain if by_level(level)]
+        for lower, upper in zip(present, present[1:]):
+            sources = by_level(lower)
+            source_ids = {v.id for v in sources}
+            for target in by_level(upper):
+                # важно именно входящее с нижнего уровня: приложение может
+                # уже иметь связь от периферии и всё равно быть оторванным
+                # от стека
+                if any(e.target_id == target.id and e.source_id in source_ids
+                       for e in self.edges):
+                    continue
+                self._add_edge(sources[0].id, target.id,
+                               [ThreatType.CO, ThreatType.TRO])
+                incoming.add(target.id)
+                connected.update((sources[0].id, target.id))
+
+        # --- 2. Драйверы сходятся к разграничению доступа ---
+        access = next((v for v in self.vertices
+                       if v.level == GraphLevel.ACCESS_CONTROL), None)
+        fallback = access or next(
+            (v for v in self.vertices
+             if v.level in (GraphLevel.FILE_SYSTEM, GraphLevel.PROCESS_MGMT)),
+            None)
+        if fallback:
+            for driver in by_level(GraphLevel.DRIVERS):
+                if driver.id in outgoing:
+                    continue
+                self._add_edge(driver.id, fallback.id,
+                               [ThreatType.CO, ThreatType.TRO])
+                outgoing.add(driver.id)
+                connected.update((driver.id, fallback.id))
+
+        # --- 3. Железо подключено к аппаратному центру ---
+        # На эталоне всё железо сходится к a₁.ₘ — материнской плате;
+        # если её нет, роль центра играет первый аппаратный компонент
+        hardware = by_level(GraphLevel.HARDWARE)
+        centre = next((v for v in hardware
+                       if "материнск" in v.label.lower()
+                       or "mb" in v.label.lower()), None)
+        centre = centre or (hardware[0] if hardware else None)
+        if centre:
+            # к центру подключается всё железо, даже если у компонента
+            # уже есть свой драйвер: иначе видеокарта с драйвером
+            # замыкаются в пару, оторванную от остального узла
+            for item in hardware:
+                if item.id == centre.id:
+                    continue
+                self._add_edge(item.id, centre.id, [ThreatType.CO])
+                connected.update((item.id, centre.id))
+            # сам центр должен вести в стек — через физический уровень
+            if centre.id not in outgoing:
+                physical = by_level(GraphLevel.PHYSICAL)
+                if physical:
+                    self._add_edge(centre.id, physical[0].id, [ThreatType.CO])
+                    connected.update((centre.id, physical[0].id))
+
+        # --- 4. Периферия подключена к аппаратному уровню ---
+        # На эталоне h₁.ₘ…h₁₁.ₘ подключены к аппаратному уровню — так же,
+        # как реальная периферия подключена к материнской плате
+        for device in by_level(GraphLevel.USER):
+            if centre:
+                self._add_edge(device.id, centre.id,
+                               [ThreatType.CO, ThreatType.TRO])
+                connected.add(device.id)
+
+        # --- 5. Одиночек остаться не должно ---
+        # Всё, что не удалось привязать по смыслу, соединяем с началом
+        # стека — иначе компонент не попадёт ни в один маршрут
+        anchor = None
+        for level in (GraphLevel.PHYSICAL, GraphLevel.ENTRY_POINT,
+                      GraphLevel.APPLICATION):
+            items = by_level(level)
+            if items:
+                anchor = items[0]
+                break
+        if anchor:
+            for vertex in self.vertices:
+                if vertex.id in connected or vertex.id == anchor.id:
+                    continue
+                self._add_edge(anchor.id, vertex.id,
+                               [ThreatType.CO, ThreatType.TRO])
+                connected.add(vertex.id)
+
+        # --- 6. До каждого компонента должна доходить угроза ---
+        # Связи железа и периферии направлены «наружу»: видеокарта ведёт
+        # к своему драйверу, периферия — к материнской плате. От точки
+        # входа по таким стрелкам не пройти, и компонент выпадает из
+        # анализа. На эталоне у аппаратного блока стрелки двусторонние —
+        # достраиваем обратное направление там, где иначе не дойти.
+        forward = {}
+        for edge in self.edges:
+            forward.setdefault(edge.source_id, []).append(edge.target_id)
+
+        def reachable() -> set:
+            seen, stack = set(), [v.id for v in by_level(GraphLevel.ENTRY_POINT)]
+            while stack:
+                current = stack.pop()
+                if current in seen:
+                    continue
+                seen.add(current)
+                stack.extend(forward.get(current, ()))
+            return seen
+
+        seen = reachable()
+        if seen:
+            # добавляем обратные рёбра, пока растёт охват
+            for _ in range(len(self.vertices)):
+                missing = [v for v in self.vertices if v.id not in seen]
+                if not missing:
+                    break
+                progress = False
+                for vertex in missing:
+                    for edge in list(self.edges):
+                        if edge.source_id == vertex.id and edge.target_id in seen:
+                            self._add_edge(edge.target_id, vertex.id,
+                                           list(edge.threat_types))
+                            forward.setdefault(edge.target_id, []).append(vertex.id)
+                            progress = True
+                            break
+                if not progress:
+                    break
+                seen = reachable()
+
     # ------------------------------------------------------------------
     # Вспомогательные
     # ------------------------------------------------------------------
