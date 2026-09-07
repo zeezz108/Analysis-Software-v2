@@ -825,12 +825,21 @@ class CanvasView:
         show_osi_decomposition(self.root, self.board)
 
     def show_threat_graph_all(self):
-        """Открывает общий граф угроз — все узлы топологии сразу."""
+        """Открывает общий граф угроз — все узлы топологии сразу.
+
+        Схема строится в браузере: там выбирается точка входа ω и цель,
+        а маршруты УБИ пересчитываются на месте.
+        """
         from views.threat_graph_all_view import show_threat_graph_all
         show_threat_graph_all(self.root, self.board)
 
     def show_kka_routes(self):
-        """Открывает окно маршрутов распространения УБИ (вектор ККА)."""
+        """Считает маршруты распространения УБИ и открывает их в браузере.
+
+        Сначала идёт поиск уязвимостей по базам CVE и БДУ — он показан
+        отдельным окном с прогрессом, затем открывается страница с полем
+        волны, целями и вектором ККА.
+        """
         from views.kka_view import show_kka_routes
         show_kka_routes(self.root, self.board)
 
@@ -1509,10 +1518,14 @@ class CanvasView:
             messagebox.showerror("Ошибка", f"Не удалось открыть CAPEC: {str(e)}")
 
     def show_threat_graph(self, node: Node):
-        """Открывает окно графа угроз для узла."""
-        from views.threat_graph_view import ThreatGraphView
+        """Открывает граф угроз узла — схема строится в браузере.
+
+        Сначала идёт поиск уязвимостей по базам CVE и БДУ, он показан
+        окном с прогрессом, затем открывается страница.
+        """
+        from views.threat_graph_view import show_threat_graph
         try:
-            ThreatGraphView(self.root, node)
+            show_threat_graph(self.root, node)
         except Exception as e:
             messagebox.showerror("Ошибка", f"Не удалось открыть граф угроз: {str(e)}")
 
