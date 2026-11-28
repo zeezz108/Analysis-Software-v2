@@ -7,7 +7,7 @@
 
 ---
 
-## [Unreleased]
+## [2.2.0] — 2026-11-28
 
 ### Fixed — «bad window path name» в консоли
 - На Windows CustomTkinter через 5–10 мс после открытия окна перекрашивает
