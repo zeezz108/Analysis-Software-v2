@@ -28,6 +28,7 @@ from utils.generators import generate_test_ip, generate_test_mac, generate_test_
 from config.node_config import NODE_CONFIG, get_node_type_russian
 from dialogs.routing_dialog import RoutingTableDialog
 from dialogs.security_passport_dialog import SecurityPassportDialog
+from utils.cpe_utils import cpe_display_name
 from dialogs.node_dialog import NodeCreationDialog
 from typing import Dict
 
@@ -159,12 +160,38 @@ class PropertiesDialog:
                 pass
 
     def load_data_async(self):
-        """Асинхронная загрузка данных."""
+        """Асинхронная загрузка данных.
+
+        Фоновый поток не трогает окно: результат он кладёт в очередь, окно
+        забирает её через after() (Python 3.13 safe). Раньше поток сам
+        вызывал after(), а при ошибке лямбда ссылалась на уже удалённую
+        переменную исключения — NameError вместо сообщения.
+        """
+        import queue
+        results: "queue.Queue" = queue.Queue()
+
+        def poll():
+            try:
+                kind, payload = results.get_nowait()
+            except queue.Empty:
+                try:
+                    if self.dialog.winfo_exists():
+                        self.dialog.after(50, poll)
+                except Exception:
+                    pass
+                return
+            try:
+                if kind == "done":
+                    self.finish_loading()
+                else:
+                    self.show_load_error(payload)
+            except Exception:
+                pass
 
         def load_thread():
             try:
                 if self.cache.is_loaded():
-                    self.dialog.after(0, self.finish_loading)
+                    results.put(("done", None))
                     return
 
                 node_type = self.element.type
@@ -185,13 +212,17 @@ class PropertiesDialog:
                         self.cached_data[tab_config["var_name"]] = items
 
                 self.cache.set_loaded()
-                self.dialog.after(0, self.finish_loading)
+                results.put(("done", None))
 
-            except Exception as e:
-                self.dialog.after(0, lambda: self.show_load_error(str(e)))
+            except Exception as e:      # noqa: BLE001 — показываем пользователю
+                results.put(("error", str(e)))
 
         thread = threading.Thread(target=load_thread, daemon=True)
         thread.start()
+        try:
+            self.dialog.after(50, poll)
+        except Exception:
+            pass
 
     def finish_loading(self):
         self.loading_active = False
@@ -224,7 +255,7 @@ class PropertiesDialog:
         """Возвращает конфигурацию для текущего типа узла."""
         return NODE_CONFIG.get(self.element.type, NODE_CONFIG["ARM"])
 
-    def get_current_selection(self, tab_config: Dict) -> str:
+    def get_current_selection(self, tab_config: Dict, raw: bool = False) -> str:
         """Получает текущее выбранное значение для вкладки."""
         properties = self.element.properties
         var_name = tab_config["var_name"]
@@ -249,12 +280,18 @@ class PropertiesDialog:
         for item in properties.get("hardware", []):
             if item.startswith(f"{prefix}:"):
                 val = item.replace(f"{prefix}:", "").strip()
-                return val.split("||")[0].strip().rstrip("- ").strip()
+                # raw=True — вместе со служебной CPE-припиской: её нужно
+                # сохранить, иначе после «Сохранить» без перевыбора
+                # компонента точный CPE терялся
+                return val if raw else cpe_display_name(val)
 
         for item in properties.get("software", []):
             if item.startswith(f"{prefix}:"):
                 val = item.replace(f"{prefix}:", "").strip()
-                return val.split("||")[0].strip().rstrip("- ").strip()
+                # raw=True — вместе со служебной CPE-припиской: её нужно
+                # сохранить, иначе после «Сохранить» без перевыбора
+                # компонента точный CPE терялся
+                return val if raw else cpe_display_name(val)
 
         return ""
 
@@ -373,7 +410,7 @@ class PropertiesDialog:
     def _create_tab_widget(self, frame, config, is_hardware):
         """Создаёт виджет выбора: CPE-браузер если есть cpe_filter, иначе старый список."""
         if "cpe_filter" in config:
-            current_value = self.get_current_selection(config)
+            current_value = self.get_current_selection(config, raw=True)
             self.create_cpe_browser(frame, config, current_value, is_hardware=is_hardware)
         else:
             items = self.cached_data.get(config["var_name"], [])
@@ -462,7 +499,9 @@ class PropertiesDialog:
         sel_frame = ctk.CTkFrame(frame, fg_color="transparent")
         sel_frame.pack(fill=tk.X, pady=(8, 0))
         ctk.CTkLabel(sel_frame, text="Выбрано:", font=("Segoe UI", 11, "bold")).pack(side=tk.LEFT, padx=(0, 5))
-        selected_label = ctk.CTkLabel(sel_frame, text=current_value if current_value else "не выбрано",
+        # Пользователю — имя без служебной CPE-приписки «||vendor|product|ver»
+        selected_label = ctk.CTkLabel(sel_frame,
+                                       text=cpe_display_name(current_value) if current_value else "не выбрано",
                                        text_color="green" if current_value else "gray")
         selected_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
         ctk.CTkButton(sel_frame, text="✕ Сбросить", width=80, height=25,
@@ -1246,9 +1285,12 @@ class ViewOnlyPropertiesDialog:
 
         # 1. Аппаратная архитектура
         hardware_items = self.node.properties.get("hardware", [])
+        # Служебная CPE-приписка «||vendor|product|version» пользователю
+        # не показывается — только отображаемое имя (cpe_display_name)
         for item in hardware_items:
             if item and isinstance(item, str) and item.strip():
-                result["🖥️ Аппаратная архитектура"].append({"text": item, "type": "hardware"})
+                result["🖥️ Аппаратная архитектура"].append(
+                    {"text": cpe_display_name(item), "type": "hardware"})
 
         # 2. Программное обеспечение и периферия
         software_items = self.node.properties.get("software", [])
@@ -1262,16 +1304,17 @@ class ViewOnlyPropertiesDialog:
                 if "драйвер" in item_lower or "driver" in item_lower:
                     continue
                 # Прикладное ПО
-                display_text = item
-                if item.startswith("Приложение:"):
-                    display_text = item.replace("Приложение:", "Прикладное ПО:", 1)
+                display_text = cpe_display_name(item)
+                if display_text.startswith("Приложение:"):
+                    display_text = display_text.replace("Приложение:", "Прикладное ПО:", 1)
                 result["💿 Прикладное ПО"].append({"text": display_text, "type": "software"})
 
         # 3. Периферия
         for category, items in peripheral_categories.items():
             if items:
                 for item in items:
-                    result["🖱️ Периферия"].append({"text": item, "category": category})
+                    result["🖱️ Периферия"].append(
+                        {"text": cpe_display_name(item), "category": category})
 
         # 4. Сетевые порты
         for port in self.node.ports:

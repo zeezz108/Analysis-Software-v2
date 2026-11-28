@@ -109,10 +109,11 @@ class Link:
             return
 
         # Добавляем клиента в список connected_clients порта AP
+        # (точка доступа обслуживает нескольких клиентов)
+        from models.node import normalize_wifi_clients
         for port in ap_node.ports:
             if port.get("port_id") == self.wifi_ap_port_id:
-                if "connected_clients" not in port:
-                    port["connected_clients"] = []
+                port["connected_clients"] = normalize_wifi_clients(port.get("connected_clients"))
 
                 # Проверяем, нет ли уже такого клиента
                 client_exists = False

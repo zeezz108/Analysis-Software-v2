@@ -3,24 +3,30 @@
 
 Зачем нужен модуль
 ------------------
-`models/threat_graph.py` строит граф одного узла и только ради отрисовки:
-рёбра там прописаны частными правилами вида `if has_ethernet: add_edge(...)`.
-Волновому алгоритму нужно другое — граф **всей** сети сразу, где вершины
+Волновому алгоритму нужен граф **всей** сети сразу, где вершины
 компонентов разных узлов связаны через физические линии связи. Именно по
 такому графу на эталонной схеме проложен маршрут χ3: он спускается по стеку
 маршрутизатора, пересекает кабель и поднимается по стеку сервера.
 
-Правило построения рёбер
-------------------------
-Взято с плаката «Модели определения объектов деструктивного воздействия»,
-где каждое ребро таксономии подписано словом «Используется:»:
+Граф угроз одного узла (models/threat_graph.py) — это подграф этого графа:
+те же вершины, те же рёбра и те же роли ЦО/ТрО. Раньше граф узла строился
+своими правилами и расходился с общим графом.
 
-    магистраль между соседними уровнями   → «для прохождения»
-    ответвление к конкретному протоколу   → «для подмены, для блокировки,
-                                             для получения доступа»
+Откуда берутся рёбра
+--------------------
+Внутри узла — из NodeDecomposition.links(): это единый источник связей,
+по нему же рисуются стрелки схемы ЭМВОС. Правила взяты с эталонного графа
+узла Grafy_1_ARM.jpg и плаката «Модели определения объектов деструктивного
+воздействия», где каждое ребро подписано словом «Используется:»:
 
-То есть переходы идут между соседними уровнями стека в обе стороны, плюс
-связи с подсистемами ядра ОС, аппаратным и пользовательским уровнями.
+    магистраль между уровнями (несущие компоненты) → «для прохождения»,
+                                                     ребро в обе стороны
+    ответвление к конкретному объекту              → «для подмены, для
+                                                     блокировки, для получения
+                                                     доступа», ребро внутрь
+
+Между узлами — по физическим линиям связи: порт одного узла ↔ порт другого.
+Порт ищется по идентификатору порта, а не по имени.
 
 ЦО и ТрО
 --------
@@ -39,7 +45,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Set, TYPE_CHECKING
 
 from models.osi_decomposition import (NodeDecomposition, OSILevel,
-                                      level_code_for)
+                                      level_code_for, link_port_ids)
 
 if TYPE_CHECKING:
     from models.node import Node
@@ -49,72 +55,18 @@ __all__ = [
     "TopologyVertex",
     "TopologyGraph",
     "build_topology_graph",
+    "build_node_graph",
     "STACK_ORDER",
+    "origin_node_for_entry",
+    "firewall_blocked_nodes",
+    "impassable_vertices",
+    "firewall_blocked_map",
 ]
 
 
 # Порядок уровней стека ЭМВОС снизу вверх. Волна поднимается по нему
 # от точки входа и спускается обратно при переходе на соседний узел.
 STACK_ORDER: List[str] = ["f", "z", "l", "t", "d", "r", "q"]
-
-# Уровни, с которых угроза уходит в подсистемы ядра ОС
-_NETWORK_LEVELS = ("z", "l", "t")
-
-# Какие компоненты уровня передают данные дальше по стеку («несущие»),
-# а какие являются только объектом воздействия.
-#
-# Различие взято с эталонного графа Grafy_1_ARM.jpg: там IEEE 802 (z1)
-# и IPv4 (l2) помечены «ЦО, ТрО» и имеют исходящие стрелки, а MAC-адрес (z3),
-# IP-адрес (l1) и ARP-таблица помечены только «ЦО» — угроза может по ним
-# ударить, но пройти через них дальше нельзя: это атрибуты и структуры
-# данных, а не протоколы переноса.
-#
-# None означает «все компоненты уровня являются несущими».
-CARRIER_NAMES: Dict[str, Optional[Set[str]]] = {
-    "f": None,                              # Все протоколы IEEE 802.x
-    "z": {"ieee 802"},
-    "l": {"ipv4", "ipv6", "ipsec"},
-    "t": {"tcp", "udp", "sctp"},
-    "d": None,                              # Сеансовые протоколы несут сессию
-    "r": None,                              # Кодирование выполняется по пути
-    "q": None,                              # Прикладное ПО — конечная точка стека
-}
-
-
-def _is_carrier(level_code: str, name: str) -> bool:
-    """Передаёт ли компонент данные на следующий уровень стека."""
-    allowed = CARRIER_NAMES.get(level_code, None)
-    if allowed is None:
-        return True
-    low = name.strip().lower()
-    return any(low.startswith(prefix) for prefix in allowed)
-
-
-# Соответствие типа порта стандарту физического уровня. Порт Ethernet
-# работает через IEEE 802.3 и не имеет отношения к Wi-Fi или WiMAX —
-# без этого соответствия волна проходила через чужие стандарты, и в
-# маршрутах появлялись бессмысленные шаги вида «IEEE 802.16» на узле,
-# где есть только витая пара.
-_PORT_MARKERS = (
-    ("rj-45",     "ieee 802.3"),
-    ("ethernet",  "ieee 802.3"),
-    ("pon",       "ieee 802.3"),
-    ("оптич",     "ieee 802.3"),
-    ("wi-fi",     "ieee 802.11"),
-    ("wifi",      "ieee 802.11"),
-    ("bluetooth", "ieee 802.15"),
-    ("wimax",     "ieee 802.16"),
-    ("usb",       "usb"),
-)
-
-
-def _port_standard(port_name: str) -> str:
-    """Стандарт физического уровня, соответствующий порту."""
-    low = port_name.lower()
-    for marker, standard in _PORT_MARKERS:
-        if marker in low:
-            return standard
-    return ""
 
 
 # ===================================================================
@@ -130,13 +82,18 @@ class TopologyVertex:
         node_id: Идентификатор узла
         node_name: Имя узла для отображения
         node_type: Тип узла (ARM, Server, Router…)
-        identifier: Идентификатор компонента в паспорте (t1.1, z4, а12.m)
+        identifier: Идентификатор компонента в паспорте (t1, z4, а12.m)
         name: Наименование компонента
         level_code: Буквенный код уровня модели УБИ
         component_type: protocol, interface, subsystem, hardware, software…
         is_entry_point: True для физических портов — точек входа УБИ (ω)
         is_target: ЦО — по компоненту можно нанести удар
         is_transit: ТрО — угроза может пройти через компонент дальше
+        port_id: Для точки входа — идентификатор порта узла (port_id)
+        category: Роль компонента в модели связей (port, os, driver …),
+            см. OSIComponent.category
+        description: Краткое описание компонента
+        origin: Почему компонент оказался на схеме
     """
 
     id: str
@@ -150,6 +107,10 @@ class TopologyVertex:
     is_entry_point: bool = False
     is_target: bool = False
     is_transit: bool = False
+    port_id: str = ""
+    category: str = ""
+    description: str = ""
+    origin: str = ""
 
     @property
     def role(self) -> str:
@@ -181,18 +142,33 @@ class TopologyGraph:
     entry_points: List[str] = field(default_factory=list)
     # Компоненты каждого узла — для быстрой выборки
     by_node: Dict[str, List[str]] = field(default_factory=dict)
+    # Подпись ребра внутри узла: что передаётся («передача кадров»)
+    edge_labels: Dict[tuple, str] = field(default_factory=dict)
 
     # ----- Построение -----
 
-    def add_vertex(self, vertex: TopologyVertex) -> None:
-        """Добавляет вершину, если её ещё нет."""
+    def add_vertex(self, vertex: TopologyVertex) -> str:
+        """Добавляет вершину и возвращает её идентификатор.
+
+        Раньше вершина с повторным идентификатором молча отбрасывалась,
+        и из графа пропадали компоненты (два накопителя с одинаковым
+        «а8.m» давали одну вершину). Разложение теперь даёт уникальные
+        идентификаторы, а на случай ошибки повтор получает суффикс «#2»,
+        «#3» — компонент не теряется.
+        """
         if vertex.id in self.vertices:
-            return
+            base, number = vertex.id, 2
+            while f"{base}#{number}" in self.vertices:
+                number += 1
+            vertex.id = f"{base}#{number}"
+            print(f"[Граф] повторный идентификатор {base!r} "
+                  f"({vertex.node_name} · {vertex.name}) — переименован")
         self.vertices[vertex.id] = vertex
         self.adjacency.setdefault(vertex.id, [])
         self.by_node.setdefault(vertex.node_id, []).append(vertex.id)
         if vertex.is_entry_point:
             self.entry_points.append(vertex.id)
+        return vertex.id
 
     def connect(self, source: str, target: str, both: bool = True) -> None:
         """Соединяет вершины. По умолчанию в обе стороны.
@@ -227,6 +203,16 @@ class TopologyGraph:
         """Все вершины, которые могут быть целевым объектом."""
         return [vid for vid, v in self.vertices.items() if v.is_target]
 
+    def entry_for_port(self, node_id: str, port_id: str) -> Optional[str]:
+        """Вершина точки входа, соответствующая порту узла (по port_id)."""
+        if not port_id:
+            return None
+        for vid in self.by_node.get(node_id, []):
+            vertex = self.vertices[vid]
+            if vertex.is_entry_point and vertex.port_id == port_id:
+                return vid
+        return None
+
     def describe(self) -> str:
         """Краткая сводка — для журнала и отладки."""
         return (f"узлов {len(self.by_node)}, вершин {len(self.vertices)}, "
@@ -237,147 +223,74 @@ class TopologyGraph:
 # Сборка
 # ===================================================================
 
-def _make_vertex(node: "Node", comp, decomposition_cache: Dict) -> TopologyVertex:
+def vertex_id(node_id: str, identifier: str) -> str:
+    """Идентификатор вершины в графе топологии: «<узел>::<компонент>»."""
+    return f"{node_id}::{identifier}"
+
+
+def _make_vertex(node: "Node", comp) -> TopologyVertex:
     """Создаёт вершину из компонента разложения узла."""
-    level_code = level_code_for(comp)
     is_entry = (comp.component_type == "interface"
                 and comp.level is OSILevel.PHYSICAL)
     return TopologyVertex(
-        id=f"{node.id}::{comp.identifier or comp.name}",
+        id=vertex_id(node.id, comp.identifier or comp.name),
         node_id=node.id,
         node_name=node.name,
         node_type=node.type,
         identifier=comp.identifier or "",
         name=comp.name,
-        level_code=level_code,
+        level_code=level_code_for(comp),
         component_type=comp.component_type,
         is_entry_point=is_entry,
+        port_id=getattr(comp, "port_id", "") if is_entry else "",
+        category=getattr(comp, "category", ""),
+        description=comp.description or "",
+        origin=getattr(comp, "origin", "") or "",
     )
 
 
-def _link_levels(graph: TopologyGraph, node_id: str,
-                 lower: str, upper: str) -> None:
-    """Соединяет соседние уровни стека по правилу несущих компонентов.
+def _build_node(graph: TopologyGraph, node: "Node",
+                decomposition: Optional[NodeDecomposition] = None
+                ) -> NodeDecomposition:
+    """Раскладывает узел на компоненты и связывает их внутри узла.
 
-    Данные поднимаются только через несущие компоненты нижнего уровня.
-    Дойдя до верхнего уровня, они попадают во все его компоненты, но
-    дальше пойдут снова лишь через несущие:
-
-        несущий(N) ↔ несущий(N+1)   — магистраль, в обе стороны
-        несущий(N) → лист(N+1)      — только внутрь: пройти сквозь нельзя
-
-    Односторонность рёбер к листьям и делает их «ЦО» без «ТрО», как
-    на эталонном графе узла.
+    Вершины — все компоненты разложения, без потерь: число вершин узла
+    равно числу компонентов. Рёбра — связи NodeDecomposition.links(),
+    те же, что стрелки на схеме ЭМВОС.
     """
-    sources = [vid for vid in graph.vertices_of_level(node_id, lower)
-               if _is_carrier(lower, graph.vertices[vid].name)]
-    for target in graph.vertices_of_level(node_id, upper):
-        target_is_carrier = _is_carrier(upper, graph.vertices[target].name)
-        for source in sources:
-            graph.connect(source, target, both=target_is_carrier)
+    decomposition = decomposition or NodeDecomposition(node)
+    components = decomposition.get_all_components()
+    by_identifier: Dict[str, str] = {}
+    for comp in components:
+        added = graph.add_vertex(_make_vertex(node, comp))
+        by_identifier.setdefault(comp.identifier, added)
 
-
-def _build_node(graph: TopologyGraph, node: "Node") -> None:
-    """Раскладывает узел на компоненты и связывает их внутри узла."""
-    decomposition = NodeDecomposition(node)
-
-    for level in OSILevel:
-        for comp in decomposition.get_components_by_level(level):
-            graph.add_vertex(_make_vertex(node, comp, {}))
-
-    node_id = node.id
-
-    # --- Точки входа: порт → свой стандарт физического уровня ---
-    entry_ids = [vid for vid in graph.by_node.get(node_id, [])
-                 if graph.vertices[vid].is_entry_point]
-    physical = graph.vertices_of_level(node_id, "f")
-
-    for entry in entry_ids:
-        standard = _port_standard(graph.vertices[entry].name)
-        matched = [vid for vid in physical
-                   if standard
-                   and graph.vertices[vid].name.lower().startswith(standard)]
-        # Если стандарт не распознан или его нет среди компонентов —
-        # соединяем со всем физическим уровнем, чтобы не разорвать граф
-        for target in (matched or physical):
-            graph.connect(entry, target)
-
-    # Если физических протоколов нет вовсе, порт ведёт сразу на канальный
-    if not physical:
-        for entry in entry_ids:
-            for target in graph.vertices_of_level(node_id, "z"):
-                graph.connect(entry, target)
-
-    # --- Магистраль стека ЭМВОС: f ↔ z ↔ l ↔ t ↔ d ↔ r ↔ q ---
-    # Уровень может отсутствовать целиком (у коммутатора нет прикладного),
-    # поэтому соединяются ближайшие непустые уровни — стек остаётся связным
-    present = [code for code in STACK_ORDER
-               if graph.vertices_of_level(node_id, code)]
-    for lower, upper in zip(present, present[1:]):
-        _link_levels(graph, node_id, lower, upper)
-
-    # --- Подсистемы ядра ОС ---
-    drivers = graph.vertices_of_level(node_id, "i")
-    access = graph.vertices_of_level(node_id, "w")
-    files = graph.vertices_of_level(node_id, "p")
-    processes = graph.vertices_of_level(node_id, "v")
-
-    # Сетевые уровни обращаются к драйверам, драйверы передают дальше —
-    # в обе стороны, они транзитные
-    for level_code in _NETWORK_LEVELS:
-        for source in graph.vertices_of_level(node_id, level_code):
-            if not _is_carrier(level_code, graph.vertices[source].name):
-                continue
-            for driver in drivers:
-                graph.connect(source, driver)
-
-    for driver in drivers:
-        for target in access:
-            graph.connect(driver, target)
-
-    # Подсистемы управления файлами и процессами — тупиковые: на эталонном
-    # графе p1 и v1 помечены только «ЦО». Ребро ведёт внутрь, но не наружу
-    for controller in access:
-        for target in files + processes:
-            graph.connect(controller, target, both=False)
-
-    # --- Аппаратный уровень: драйверы управляют железом ---
-    hardware = graph.vertices_of_level(node_id, "a")
-    for driver in drivers:
-        for target in hardware:
-            graph.connect(driver, target)
-
-    # --- Пользовательский уровень ---
-    # Периферия — тоже тупик: h1…h10 на эталонном графе помечены «ЦО».
-    # Исключение — съёмные носители, они переносят угрозу дальше,
-    # поэтому для них ребро двустороннее
-    user = graph.vertices_of_level(node_id, "h")
-    for target in user:
-        removable = "носител" in graph.vertices[target].name.lower()
-        for source in graph.vertices_of_level(node_id, "q"):
-            graph.connect(source, target, both=removable)
-        for driver in drivers:
-            graph.connect(driver, target, both=removable)
+    for source, target, label, both in decomposition.links(detailed=True):
+        a, b = by_identifier.get(source), by_identifier.get(target)
+        if not a or not b:
+            continue
+        graph.connect(a, b, both=both)
+        graph.edge_labels[(a, b)] = label
+        if both:
+            graph.edge_labels.setdefault((b, a), label)
+    return decomposition
 
 
 def _port_vertex(graph: TopologyGraph, node: "Node",
                  port_id: str) -> Optional[str]:
-    """Находит вершину точки входа, соответствующую порту узла."""
+    """Находит вершину точки входа, соответствующую порту узла.
+
+    Порт ищется по идентификатору: у узла может быть два порта с одним
+    именем (после удаления ETH1 окно добавляет второй «ETH2»), и поиск по
+    имени цеплял обе связи к первому из них. Если идентификатор не задан
+    (старые схемы), подходит единственная сетевая точка входа узла.
+    """
+    found = graph.entry_for_port(node.id, port_id)
+    if found or port_id:
+        return found
     entries = [vid for vid in graph.by_node.get(node.id, [])
                if graph.vertices[vid].is_entry_point]
-    if not entries:
-        return None
-
-    port_name = ""
-    for port in node.ports:
-        if port.get("port_id") == port_id:
-            port_name = port.get("name", "")
-            break
-
-    # Ищем по имени порта; если не нашли — берём первую точку входа узла
-    return next((vid for vid in entries
-                 if port_name and port_name in graph.vertices[vid].name),
-                entries[0])
+    return entries[0] if len(entries) == 1 else None
 
 
 def _connect_nodes(graph: TopologyGraph, board: "Board",
@@ -386,7 +299,8 @@ def _connect_nodes(graph: TopologyGraph, board: "Board",
 
     Это единственные рёбра, выводящие волну за пределы узла — на эталонной
     схеме им соответствует шаг χ3.5, переход с порта маршрутизатора
-    на порт сервера.
+    на порт сервера. У Wi-Fi-связи порты берутся из wifi_ap_port_id
+    и wifi_client_port_id (см. link_port_ids).
 
     Отдельно обрабатывается транзит через неразложенные узлы. «Интернет» —
     абстрактный провайдер без собственной архитектуры, он не раскладывается
@@ -402,8 +316,9 @@ def _connect_nodes(graph: TopologyGraph, board: "Board",
         if link.a.id in skipped or link.b.id in skipped:
             continue
 
-        end_a = _port_vertex(graph, link.a, link.ports_connected.get("a", ""))
-        end_b = _port_vertex(graph, link.b, link.ports_connected.get("b", ""))
+        port_a, port_b = link_port_ids(link)
+        end_a = _port_vertex(graph, link.a, port_a)
+        end_b = _port_vertex(graph, link.b, port_b)
         if end_a and end_b:
             graph.connect(end_a, end_b)
 
@@ -424,10 +339,10 @@ def _connect_nodes(graph: TopologyGraph, board: "Board",
             transit_links[link.a.id].add(link.b.id)
             transit_links[link.b.id].add(link.a.id)
         elif a_skipped or b_skipped:
-            transit, real, port_key = ((link.a, link.b, "b") if a_skipped
-                                       else (link.b, link.a, "a"))
-            vertex = _port_vertex(graph, real,
-                                  link.ports_connected.get(port_key, ""))
+            port_a, port_b = link_port_ids(link)
+            transit, real, port = ((link.a, link.b, port_b) if a_skipped
+                                   else (link.b, link.a, port_a))
+            vertex = _port_vertex(graph, real, port)
             if vertex:
                 attached[transit.id].append(vertex)
 
@@ -452,8 +367,8 @@ def _connect_nodes(graph: TopologyGraph, board: "Board",
 
 def _mark_roles(graph: TopologyGraph) -> None:
     """Расставляет метки ЦО и ТрО по правилу эталонного графа."""
-    for vertex_id, vertex in graph.vertices.items():
-        vertex.is_transit = bool(graph.adjacency.get(vertex_id))
+    for vertex_key, vertex in graph.vertices.items():
+        vertex.is_transit = bool(graph.adjacency.get(vertex_key))
         vertex.is_target = not vertex.is_entry_point
 
 
@@ -482,3 +397,101 @@ def build_topology_graph(board: "Board",
     _connect_nodes(graph, board, skipped)
     _mark_roles(graph)
     return graph
+
+
+def build_node_graph(node: "Node") -> TopologyGraph:
+    """Граф компонентов одного узла — та же часть общего графа топологии.
+
+    Рёбра между узлами касаются только портов, поэтому вершины, рёбра
+    внутри узла и роли ЦО/ТрО здесь совпадают с общим графом. На этом
+    строится граф угроз узла (models/threat_graph.py).
+    """
+    graph = TopologyGraph()
+    _build_node(graph, node)
+    _mark_roles(graph)
+    return graph
+
+
+# ===================================================================
+# Межсетевой экран и маршруты УБИ
+# ===================================================================
+#
+# Контракт (используют views/*, models/kka.py и страницы схем):
+#
+#   origin_node_for_entry(graph, board, entry_vertex_id) -> str
+#   firewall_blocked_nodes(board, origin_node_id, matrix=None) -> Set[str]
+#   impassable_vertices(graph, board, origin_node_id, matrix=None) -> Set[str]
+#   firewall_blocked_map(graph, board) -> Dict[str, List[str]]
+#
+# Правило: если матрица связности говорит, что трафик из узла-источника
+# к узлу X запрещён межсетевым экраном (статус BLOCKED), волна УБИ от этого
+# источника не проходит через компоненты узла X. Узел, на котором стоит
+# экран, атаковать по-прежнему можно.
+
+
+def origin_node_for_entry(graph: TopologyGraph, board: "Board",
+                          entry_vertex_id: str) -> str:
+    """Откуда приходит атака через точку входа.
+
+    Порт с линией связи — атака приходит с узла на другом конце линии
+    (WAN маршрутизатора → «Интернет»). Порт без связи (USB, свободный
+    разъём) — источник сам узел: физический доступ.
+
+    Порт сравнивается по идентификатору (port_id), который хранит вершина.
+    Раньше сравнивалось имя вершины «Порт ETH1-WAN (RJ-45)» с именем порта
+    «ETH1-WAN», они не совпадали, и источником всегда оказывался сам узел.
+    """
+    vertex = graph.vertices.get(entry_vertex_id)
+    if vertex is None:
+        return ""
+    port_id = vertex.port_id
+    if not port_id:
+        return vertex.node_id
+    for link in board.links:
+        if link.a is None or link.b is None:
+            continue
+        port_a, port_b = link_port_ids(link)
+        if link.a.id == vertex.node_id and port_a == port_id:
+            return link.b.id
+        if link.b.id == vertex.node_id and port_b == port_id:
+            return link.a.id
+    return vertex.node_id
+
+
+def firewall_blocked_nodes(board: "Board", origin_node_id: str,
+                           matrix=None) -> Set[str]:
+    """Узлы, трафик к которым из origin запрещён межсетевым экраном."""
+    from models.connectivity_matrix import ConnectivityMatrix, ConnectivityStatus
+    if not origin_node_id:
+        return set()
+    if matrix is None:
+        matrix = ConnectivityMatrix(board)
+    blocked: Set[str] = set()
+    for node in board.nodes:
+        if node.id == origin_node_id:
+            continue
+        _ok, status, _reason = matrix.can_communicate(origin_node_id, node.id)
+        if status == ConnectivityStatus.BLOCKED:
+            blocked.add(node.id)
+    return blocked
+
+
+def impassable_vertices(graph: TopologyGraph, board: "Board",
+                        origin_node_id: str, matrix=None) -> Set[str]:
+    """Вершины, через которые волна от origin не проходит.
+
+    Передаётся в wave.propagate как условие проходимости:
+    ``propagate(adj, [entry], passable=lambda v: v not in blocked)``.
+    """
+    result: Set[str] = set()
+    for node_id in firewall_blocked_nodes(board, origin_node_id, matrix):
+        result.update(graph.by_node.get(node_id, []))
+    return result
+
+
+def firewall_blocked_map(graph: TopologyGraph, board: "Board") -> Dict[str, List[str]]:
+    """Для страниц: узел-источник → непроходимые для него вершины."""
+    from models.connectivity_matrix import ConnectivityMatrix
+    matrix = ConnectivityMatrix(board)
+    return {node.id: sorted(impassable_vertices(graph, board, node.id, matrix))
+            for node in board.nodes}

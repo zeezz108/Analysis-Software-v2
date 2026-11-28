@@ -24,24 +24,108 @@
 Критичность V по методике ФСТЭК: она требует поиска по базам CVE и БДУ
 почти на два гигабайта. Поиск идёт здесь, в фоновом потоке с прогрессом,
 и готовые оценки вкладываются в страницу числами.
+
+Поиск — только через database.vuln_lookup.lookup_component_vulns, как в
+паспорте и других схемах, показатель P — только is_internet_facing(node,
+board). Раньше здесь был свой разбор CPE по имени и своё правило P, и один
+компонент получал в разных окнах разные CVE и разную критичность.
 """
 
 import os
 import queue
 import tempfile
 import threading
-import webbrowser
 from tkinter import messagebox
-from typing import Dict
+from typing import Callable, Dict, Optional, Tuple
 
 import customtkinter as ctk
 
 from models.node import Node
 from models.threat_graph import ThreatGraphBuilder
+from utils.page_window import open_page
 from utils.node_graph_html import build_node_graph_html
 from utils.theme import color, sp
 
-__all__ = ["show_threat_graph", "ThreatGraphView"]
+__all__ = ["show_threat_graph", "ThreatGraphView", "assess_node_graph",
+           "vertex_search_key"]
+
+
+# Тип компонента по коду уровня — если вершина графа узла сама его не
+# хранит. Коды — как в паспорте: h q r d t l z i w p v f а
+_TYPE_BY_CODE = {
+    "f": "protocol", "z": "protocol", "l": "protocol", "t": "protocol",
+    "d": "protocol", "r": "protocol",
+    "i": "subsystem", "w": "subsystem", "p": "subsystem", "v": "subsystem",
+    "a": "hardware", "а": "hardware",
+    "h": "peripheral",
+}
+
+
+def vertex_search_key(vertex) -> Tuple[str, str, str]:
+    """Что искать для вершины графа узла: (имя, тип компонента, код уровня).
+
+    Вершина графа узла может хранить тип, код и полное имя компонента сама
+    (граф узла собран как подграф общего графа) — тогда ищется ровно то же,
+    что в паспорте и «Маршрутах УБИ». Иначе тип и код выводятся из уровня
+    GraphLevel. Точка входа получает тип «interface» — поиск по ней не ведётся.
+    """
+    from models.threat_graph import GRAPH_LEVEL_CODES
+
+    level = getattr(vertex, "level", None)
+    level_name = str(getattr(level, "name", "") or "")
+    name = (getattr(vertex, "full_name", "") or getattr(vertex, "component_name", "")
+            or getattr(vertex, "label", ""))
+    code = (getattr(vertex, "level_code", "")
+            or GRAPH_LEVEL_CODES.get(level, "") or "q")
+
+    ctype = getattr(vertex, "component_type", "") or ""
+    if getattr(vertex, "category", "") == "os":
+        # Сама ОС узла ищется как ОС — так же, как в схеме ЭМВОС и паспорте
+        ctype = "os"
+    if not ctype:
+        if level_name == "ENTRY_POINT" or getattr(vertex, "is_entry_point", False):
+            ctype = "interface"
+        elif code == "q":
+            # Прикладной уровень: программа узла (есть имя компонента с CPE)
+            # или прикладной протокол
+            ctype = "software" if getattr(vertex, "component_name", "") \
+                else "protocol"
+        else:
+            ctype = _TYPE_BY_CODE.get(code, "")
+    return name, ctype, code
+
+
+def assess_node_graph(graph, node, search,
+                      progress: Optional[Callable[[int, int], None]] = None
+                      ) -> Dict[str, object]:
+    """Оценки V вершин графа узла — единым поиском и с кешем.
+
+    Args:
+        graph: ThreatGraph узла
+        node: узел-владелец
+        search: models.kka.VulnSearch (базы, кеш, P через is_internet_facing)
+        progress: необязательный отчёт о ходе: (сделано, всего)
+
+    Returns:
+        Оценки FSTECAssessment по id вершины
+    """
+    from models.fstec_criticality import assess_component
+
+    assessments: Dict[str, object] = {}
+    facing = search.internet_facing(node)
+    total = len(graph.vertices)
+    for index, vertex in enumerate(graph.vertices):
+        if progress is not None and index % 5 == 0:
+            progress(index + 1, total)
+        name, ctype, code = vertex_search_key(vertex)
+        found = search.lookup(name, ctype, code, node)
+        if not found.cves:
+            continue
+        assessments[vertex.id] = assess_component(
+            node.type, found.cves, facing,
+            vulnerable_percent=search.vulnerable_percent(node),
+            bdu_records=found.bdu_records or {})
+    return assessments
 
 
 class _Progress:
@@ -51,9 +135,10 @@ class _Progress:
     в Python 3.13 обращаться к виджетам из чужого потока нельзя.
     """
 
-    def __init__(self, parent, node: Node):
+    def __init__(self, parent, node: Node, board=None):
         self.parent = parent
         self.node = node
+        self.board = board
         self.graph = ThreatGraphBuilder(node).build()
         self.assessments: Dict[str, object] = {}
 
@@ -79,13 +164,6 @@ class _Progress:
         self._bar.set(0.0)
         self._bar.pack()
 
-        ctk.CTkLabel(
-            frame,
-            text="Схема откроется в браузере: щелчок по вершине\n"
-                 "показывает её связи и сведения о компоненте.",
-            font=("Segoe UI", sp(10)), justify="left",
-            text_color=color("text_muted")).pack(anchor="w", pady=(sp(12), 0))
-
         self.window.update_idletasks()
         self._centre()
         self._start()
@@ -106,65 +184,16 @@ class _Progress:
 
         def worker():
             try:
-                from database.bdu_db import BDUDatabase
-                from database.cve_db import CVEDatabase
-                from models.fstec_criticality import assess_component
-                from models.threat_graph import GRAPH_LEVEL_CODES
-                from utils.cpe_utils import (extract_cpe_components,
-                                             get_protocol_cpe)
-                from utils.level_filter import filter_cves_by_level
+                from models.kka import VulnSearch
 
-                db = CVEDatabase()
-                bdu = BDUDatabase()
-
-                internet_facing = self.node.type in ("Router", "Internet") or any(
-                    p.get("port_type") == "wan" or "wan" in p.get("name", "").lower()
-                    for p in self.node.ports)
-
-                total = len(self.graph.vertices)
-                for index, vertex in enumerate(self.graph.vertices):
-                    if index % 5 == 0:
-                        q.put(("progress", index + 1, total))
-
-                    vendor = product = version = ""
-                    if vertex.component_name:
-                        cpe = extract_cpe_components(vertex.component_name)
-                        vendor = cpe.get("vendor", "")
-                        product = cpe.get("product", "")
-                        version = cpe.get("version", "")
-                    if not vendor:
-                        proto = get_protocol_cpe(vertex.label)
-                        if proto:
-                            vendor, product = proto["vendor"], proto["product"]
-                    if not vendor or not product:
-                        continue
-
-                    cves = db.get_cves_for_component(vendor, product, version)
-                    if not cves and version:
-                        cves = db.get_cves_for_component(vendor, product, "")
-                    if not cves:
-                        continue
-
-                    # Отбор по уровню: выборка по CPE относится к продукту
-                    # целиком, поэтому без фильтра критичность вершины
-                    # считалась бы по чужим уязвимостям
-                    cves = filter_cves_by_level(
-                        cves,
-                        level_code=GRAPH_LEVEL_CODES.get(vertex.level, "q"),
-                        component_name=vertex.component_name or vertex.label,
-                        limit=10)
-                    if not cves:
-                        continue
-
-                    # Данные БДУ ФСТЭК: наличие эксплойта даёт показатель E,
-                    # русское описание — показатель H
-                    records = bdu.get_many_by_cve(
-                        [c.get("cve_id", "") for c in cves]) if bdu.available else {}
-
-                    q.put(("vertex", vertex.id, assess_component(
-                        self.node.type, cves, internet_facing,
-                        bdu_records=records)))
-
+                # Базы открываются один раз, поиск кешируется на запуск окна
+                search = VulnSearch(self.board)
+                assessments = assess_node_graph(
+                    self.graph, self.node, search,
+                    progress=lambda done, total: q.put(
+                        ("progress", done, total)))
+                for vid, assessment in assessments.items():
+                    q.put(("vertex", vid, assessment))
                 q.put(("done",))
             except Exception as exc:      # noqa: BLE001 — показываем пользователю
                 q.put(("error", str(exc)))
@@ -216,7 +245,7 @@ class _Progress:
                                 f"threat_graph_{safe or 'node'}.html")
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(page)
-            webbrowser.open("file:///" + path.replace("\\", "/"))
+            open_page(path, f"Граф угроз узла «{self.node.name}»")
         except Exception as exc:      # noqa: BLE001 — показываем пользователю
             messagebox.showerror(
                 "Граф угроз", "Не удалось построить схему: " + str(exc))
@@ -230,18 +259,28 @@ class _Progress:
             pass
 
 
-def show_threat_graph(parent, node: Node) -> None:
-    """Строит граф угроз узла и открывает его в браузере."""
+def show_threat_graph(parent, node: Node, board=None) -> None:
+    """Строит граф угроз узла и открывает его в браузере.
+
+    Args:
+        parent: окно-владелец
+        node: узел
+        board: схема сети — нужна, чтобы показатель P (доступность из
+            Интернета) считался по матрице связности, как в других окнах.
+            Без неё is_internet_facing решает по самому узлу
+    """
+    if board is None:
+        board = getattr(parent, "board", None)
     graph = ThreatGraphBuilder(node).build()
     if not graph.vertices:
         messagebox.showinfo(
             "Граф угроз",
             "У узла не заполнены компоненты — граф пуст.")
         return
-    _Progress(parent, node)
+    _Progress(parent, node, board)
 
 
 # Прежнее имя: контекстное меню узла вызывало класс напрямую
-def ThreatGraphView(parent, node: Node) -> None:      # noqa: N802 — старое имя
+def ThreatGraphView(parent, node: Node, board=None) -> None:      # noqa: N802
     """Совместимость с прежним вызовом из контекстного меню."""
-    show_threat_graph(parent, node)
+    show_threat_graph(parent, node, board)

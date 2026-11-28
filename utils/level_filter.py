@@ -59,9 +59,12 @@ class LevelProfile:
         code: Буквенный код уровня (f, z, l, t, d, r, q, a, i, w, p, v, h)
         title: Человекочитаемое название уровня
         keywords: Слова, характерные для обработчика этого уровня
-        stop_words: Слова, однозначно указывающие на чужой уровень
+        stop_words: Слова, однозначно указывающие на чужой уровень —
+            уязвимость с таким словом в строку уровня не попадает
         cwe_typical: CWE, часто встречающиеся на этом уровне (бонус)
         cwe_impossible: CWE, которые на этом уровне быть не могут (штраф)
+        accept_all: Не требовать имени компонента в описании (строка ОС)
+        threshold: Собственный порог профиля вместо SCORE_THRESHOLD
     """
 
     code: str
@@ -70,6 +73,11 @@ class LevelProfile:
     stop_words: Sequence[str] = ()
     cwe_typical: Set[int] = field(default_factory=set)
     cwe_impossible: Set[int] = field(default_factory=set)
+    # accept_all — профиль строки, где уязвимость продукта и есть уязвимость
+    # компонента (строка «ОС»): имя в описании не требуется, слова уровня
+    # только упорядочивают, порог — threshold
+    accept_all: bool = False
+    threshold: Optional[int] = None
 
     # Скомпилированные шаблоны — заполняются лениво в _compiled()
     _kw_re: Optional[re.Pattern] = field(default=None, repr=False, compare=False)
@@ -207,8 +215,10 @@ LEVEL_PROFILES: Dict[str, LevelProfile] = {
             "port exhaustion", "socket", "listening port", "datagram",
             "tcp stack", "tcp/ip stack", "connection reset", "keepalive",
         ),
+        # «kernel driver» здесь не стоп-слово: стек TCP/IP Windows (tcpip.sys)
+        # и есть драйвер ядра — его уязвимости как раз транспортные
         stop_words=_WEB_NOISE + _CREDENTIAL_NOISE + _APP_NOISE + (
-            "file system", "sql", "kernel driver",
+            "file system", "sql",
         ),
         cwe_typical={20, 125, 787, 400, 476, 362},
         cwe_impossible={79, 89, 352, 434, 22, 306},
@@ -350,6 +360,38 @@ LEVEL_PROFILES: Dict[str, LevelProfile] = {
         cwe_impossible={79, 89, 1300},
     ),
 
+    # ── Сама операционная система (строка «ОС: …» в ядре) ───────────
+    # Раньше строке ОС подбирался прикладной профиль «q» со стоп-словом
+    # «kernel», а имя компонента требовалось в описании: «Windows Kernel
+    # Elevation of Privilege» отсеивалась как «ядро», «Win32k …» — как
+    # не упоминающая Windows. В итоге уязвимости ядра Windows не попадали
+    # ни в одну строку паспорта. Все уязвимости CPE самой ОС (после отсева
+    # платформ в database/cve_db.py) относятся к ОС, поэтому профиль
+    # принимает всё, кроме прикладных программ того же вендора, а слова
+    # системного уровня лишь поднимают запись выше.
+    "os": LevelProfile(
+        code="os",
+        title="Операционная система",
+        keywords=(
+            "kernel", "kernel-mode", "win32k", "ntoskrnl", "clfs",
+            "common log file system", "elevation of privilege",
+            "privilege escalation", "local privilege", "remote code execution",
+            "security feature bypass", "driver", "subsystem", "lsass", "csrss",
+            "lsa", "kerberos", "ntlm", "smb", "rpc", "tcp/ip", "service",
+        ),
+        stop_words=(
+            "microsoft office", "office 365", "microsoft 365 apps", "microsoft word",
+            "microsoft excel", "microsoft outlook", "microsoft powerpoint",
+            "sharepoint", "exchange server", "visual studio", "microsoft teams",
+            "skype for business", "sql server", "dynamics 365", "flash player",
+            "adobe reader", "acrobat",
+        ),
+        cwe_typical={269, 416, 787, 122, 125, 190, 362, 476, 284, 20},
+        cwe_impossible=set(),
+        accept_all=True,
+        threshold=0,
+    ),
+
     # ── Пользовательский уровень модели УБИ (периферия) ─────────────
     "h": LevelProfile(
         code="h",
@@ -409,8 +451,22 @@ COMPONENT_TOKENS: Dict[str, Sequence[str]] = {
     # одни и те же уязвимости продублируются в трёх местах
     "ip-адрес":                     ("ip address", "ip packet", "ip header",
                                      "ip spoofing"),
-    "mac адрес":                    ("mac address",),
-    "mac-адрес":                    ("mac address",),
+    # Только «MAC address»: голое «mac» ловило «Mac OS X» — в строку
+    # «MAC-адрес» попадали Adobe Flash и Reader «on Windows and Mac OS X»
+    "mac адрес":                    ("mac address", "mac addresses", "mac-address",
+                                     "mac spoofing"),
+    "mac-адрес":                    ("mac address", "mac addresses", "mac-address",
+                                     "mac spoofing"),
+    # HTTP-сессии и кодирование данных HTTP: голое «http» есть в описании
+    # любой веб-уязвимости, признак компонента — сами сессии и кодирование
+    "httpус":                       ("session", "session id", "session token",
+                                     "session fixation", "cookie"),
+    "httpкд":                       ("content-encoding", "transfer-encoding",
+                                     "chunked", "request smuggling", "gzip",
+                                     "deflate", "decompression", "encoding"),
+    "модели разграничения доступа": ("access control", "privilege", "permission"),
+    "драйвер мыши":                 ("mouse", "hid"),
+    "драйвер накопителя":           ("storage", "disk", "nvme", "sata"),
     "arp-таблица":                  ("arp",),
     "разъем":                       ("connector", "port"),
     "разъём":                       ("connector", "port"),
@@ -418,14 +474,79 @@ COMPONENT_TOKENS: Dict[str, Sequence[str]] = {
     "порт":                         ("port",),
 }
 
+# Русские названия, у которых перевод полностью заменяет латинские
+# фрагменты имени: «mac» из «MAC-адрес» и «http» из «HTTPУС» слишком общие
+_EXCLUSIVE_TRANSLATIONS = {"mac адрес", "mac-адрес", "httpус", "httpкд"}
+
+# Синонимы: в описаниях NVD протокол часто назван именем реализации —
+# «OpenSSH», «sshd», «scp», а TLS в Windows — «Secure Channel» (SChannel)
+COMPONENT_SYNONYMS: Dict[str, Sequence[str]] = {
+    "ssh":  ("openssh", "scp", "sftp", "ssh-agent", "libssh", "ssh client"),
+    "tls":  ("schannel", "secure channel", "dtls"),
+    "ssl":  ("schannel", "secure channel", "openssl"),
+    "smb":  ("smbv1", "smbv2", "smbv3", "smb2", "smb3", "cifs"),
+    "rdp":  ("remote desktop",),
+    "snmp": ("snmpv1", "snmpv2", "snmpv3", "net-snmp"),
+    "ftp":  ("tftp",),
+    # Стандарты IEEE: в описаниях пишут не номер, а название технологии
+    "802.11": ("wi-fi", "wifi", "wlan", "wireless lan"),
+    "802.15": ("bluetooth",),
+    "802.16": ("wimax",),
+    "802.3":  ("ethernet",),
+}
+
+# Синонимы роли «-сервер»: серверная часть называется демоном
+COMPONENT_SERVER_SYNONYMS: Dict[str, Sequence[str]] = {
+    "ssh":  ("sshd",),
+    "ftp":  ("ftpd", "vsftpd", "proftpd"),
+    "smb":  ("smbd",),
+    "snmp": ("snmpd",),
+    "rdp":  ("remote desktop services",),
+}
+
+# Стоп-слова роли «-клиент»: уязвимость серверной части в строку клиента
+# не попадает («OpenSSH's server (sshd)» — не уязвимость SSH-клиента)
+COMPONENT_CLIENT_STOPS: Dict[str, Sequence[str]] = {
+    "ssh":  ("sshd", "ssh server", "openssh server"),
+    "ftp":  ("ftpd", "ftp server"),
+    "smb":  ("smbd", "smb server", "srv2.sys"),
+    "rdp":  ("remote desktop services", "remote desktop gateway", "rd gateway",
+             "rdp server"),
+}
+
 # Токены короче трёх символов ловят слишком много ложных совпадений
 _MIN_TOKEN_LEN = 3
 
-# Служебные слова, которые не несут смысла при поиске в описании CVE
+# Служебные слова, которые не несут смысла при поиске в описании CVE.
+# «mac» — это и «MAC-адрес», и «Mac OS X»; «ieee» есть у любого стандарта 802
 _STOP_TOKENS = {
     "для", "and", "the", "уровень", "уровня", "протокол", "сервер", "клиент",
     "server", "client", "подсистема", "модель", "устройств", "устройства",
+    "mac", "ieee",
 }
+
+
+def _protocol_role(component_name: str) -> str:
+    """«клиент», «сервер» или "" — по окончанию имени («SSH-клиент»)."""
+    name = (component_name or "").lower().strip()
+    if name.endswith("-клиент") or name.endswith(" клиент"):
+        return "клиент"
+    if name.endswith("-сервер") or name.endswith(" сервер"):
+        return "сервер"
+    return ""
+
+
+def component_stop_words(component_name: str) -> List[str]:
+    """Стоп-слова самого компонента (сейчас — серверная часть у клиента)."""
+    if _protocol_role(component_name) != "клиент":
+        return []
+    base = re.split(r"[-\s]", (component_name or "").lower().strip())[0]
+    return list(COMPONENT_CLIENT_STOPS.get(base, ()))
+
+
+def is_os_component(component_name: str) -> bool:
+    """Строка самой ОС узла: «ОС: Microsoft Windows 10 …»."""
+    return (component_name or "").strip().lower().startswith("ос:")
 
 
 def component_search_tokens(component_name: str) -> List[str]:
@@ -442,21 +563,31 @@ def component_search_tokens(component_name: str) -> List[str]:
     Returns:
         Список токенов в нижнем регистре
     """
-    name = component_name.lower().strip()
+    # Служебная CPE-приписка «…||vendor|product|version» — не часть имени
+    name = component_name.split("||", 1)[0].lower().strip()
     tokens: List[str] = []
 
     # 1) Явный перевод русских названий
+    exclusive = False
     for ru_key, en_tokens in COMPONENT_TOKENS.items():
-        if ru_key in name:
+        # С начала слова: «порт» не должен находиться внутри «транспортный»
+        if re.search(rf"(?<![а-яёa-z]){re.escape(ru_key)}", name):
             tokens.extend(en_tokens)
+            exclusive = ru_key in _EXCLUSIVE_TRANSLATIONS
             break
 
     # 2) Латинские фрагменты самого названия (TCP, IPv4, SSL, HTTP)
-    for raw in re.findall(r"[a-z0-9][a-z0-9.\-/]*", name):
-        for part in raw.split("/"):
-            part = part.strip(".-")
-            if len(part) >= _MIN_TOKEN_LEN and part not in _STOP_TOKENS:
-                tokens.append(part)
+    if not exclusive:
+        role = _protocol_role(name)
+        for raw in re.findall(r"[a-z0-9][a-z0-9.\-/]*", name):
+            for part in raw.split("/"):
+                part = part.strip(".-")
+                if len(part) >= _MIN_TOKEN_LEN and part not in _STOP_TOKENS:
+                    tokens.append(part)
+                    # 3) Синонимы: «ssh» → OpenSSH, scp, sftp; у сервера — sshd
+                    tokens.extend(COMPONENT_SYNONYMS.get(part, ()))
+                    if role != "клиент":
+                        tokens.extend(COMPONENT_SERVER_SYNONYMS.get(part, ()))
 
     # Убираем дубликаты, сохраняя порядок
     seen: Set[str] = set()
@@ -476,7 +607,10 @@ def component_search_tokens(component_name: str) -> List[str]:
 # проходило порог, а два ключевых слова уровня — тоже.
 W_COMPONENT_HIT = 5     # Название компонента встретилось в описании
 W_KEYWORD_HIT = 2       # Ключевое слово уровня
-W_STOP_HIT = -3         # Стоп-слово чужого уровня
+# Стоп-слово чужого уровня исключает уязвимость из строки. Раньше это был
+# штраф −3, и Samba проходила в строку «TCP»: 5 (tcp) + 2 (слово уровня)
+# − 3 (samba) + 2 (CWE) = 6 при пороге 5
+W_STOP_HIT = -100
 W_CWE_TYPICAL = 2       # CWE характерен для уровня
 W_CWE_IMPOSSIBLE = -6   # CWE на этом уровне невозможен
 
@@ -548,9 +682,8 @@ def _score_prepared(description: str, cwe_numbers: Set[int],
         if kw_re is not None:
             hits = len({m.group(0) for m in kw_re.finditer(description)})
             score += W_KEYWORD_HIT * min(hits, _MAX_KEYWORD_CREDIT)
-        if sw_re is not None:
-            stops = len({m.group(0) for m in sw_re.finditer(description)})
-            score += W_STOP_HIT * stops
+        if sw_re is not None and sw_re.search(description):
+            return W_STOP_HIT
 
     if cwe_numbers & profile.cwe_impossible:
         score += W_CWE_IMPOSSIBLE
@@ -664,17 +797,29 @@ def filter_cves_by_level(cves: Iterable[Dict],
         уязвимостей продукта нет относящихся к этому уровню. В эталонном
         паспорте у многих компонентов в колонке CVE стоит прочерк.
     """
-    if threshold is None:
-        threshold = SCORE_THRESHOLD
+    # Строка самой ОС получает системный профиль, какой бы код уровня
+    # ни пришёл: level_code_for() отдаёт для неё прикладной «q»
+    if is_os_component(component_name):
+        level_code = "os"
+    # Аппаратный уровень в паспорте пишется кириллической «а», в коде
+    # профилей — латинской «a»: без этого железо шло бы без фильтра
+    level_code = {"а": "a"}.get(level_code, level_code)
 
     profile = LEVEL_PROFILES.get(level_code)
     if profile is None:
         # Уровень неизвестен — отдаём как есть, отсортировав по CVSS
         return sorted(cves, key=_cvss_value, reverse=True)[:limit]
 
-    tokens = component_search_tokens(component_name) if component_name else []
+    if threshold is None:
+        threshold = (profile.threshold if profile.threshold is not None
+                     else SCORE_THRESHOLD)
+
+    tokens = (component_search_tokens(component_name)
+              if component_name and not profile.accept_all else [])
     tok_re = _token_regex(tuple(tokens))
     kw_re, sw_re = profile.compiled()
+    own_stops = component_stop_words(component_name)
+    own_stop_re = _token_regex(tuple(own_stops)) if own_stops else None
 
     # Если у компонента есть узнаваемое имя (TCP, IPSec, ARP, Wi-Fi),
     # требуем, чтобы оно встречалось в описании. Иначе строка «IPSec»
@@ -685,7 +830,10 @@ def filter_cves_by_level(cves: Iterable[Dict],
     # Когда токенов нет (название целиком русское и перевода для него
     # не задано), допуск идёт по словам уровня — иначе строка осталась бы
     # пустой при наличии подходящих уязвимостей.
-    if tokens:
+    if profile.accept_all:
+        prescreen = ()
+        gate = None
+    elif tokens:
         prescreen = tuple(tokens)
         gate = tok_re
     else:
@@ -700,6 +848,8 @@ def filter_cves_by_level(cves: Iterable[Dict],
             continue
         # Точная проверка с границами слов: «tcp» не должен ловиться в «tcpdump»
         if gate is not None and not gate.search(description):
+            continue
+        if own_stop_re is not None and own_stop_re.search(description):
             continue
         score = _score_prepared(
             description, _parse_cwe_numbers(cve.get("cwe_id")),

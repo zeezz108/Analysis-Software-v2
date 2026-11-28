@@ -12,12 +12,15 @@
 
 Все данные — адекватные, реальные, взаимосовместимые по IP-адресации.
 
-Топология по умолчанию (preset_topology):
-  Интернет ↔ Маршрутизатор ↔ [АРМ1, АРМ2, Сервер1]
-  Маршрутизатор: 192.168.1.1/24 (внутренняя сеть), VPN-сервер
-  АРМ1: 192.168.1.10/24, VPN-клиент
-  АРМ2: 192.168.1.11/24
-  Сервер1: 192.168.1.100/24
+Топология по умолчанию (CanvasView.build_test_topology):
+  Интернет ↔ Маршрутизатор ↔ [АРМ-Офис, АРМ-Разработчик, Сервер]
+  Маршрутизатор: WAN 10.0.0.2/24; три LAN-порта 192.168.1.1/24 — коммутируемая
+    группа (встроенный коммутатор, один интерфейс и один connected-маршрут);
+    VPN-сервер 10.8.0.1/24
+  АРМ-Офис: 192.168.1.10/24
+  АРМ-Разработчик: 192.168.1.11/24
+  Сервер: 192.168.1.100/24
+  Пресет VPN-клиента (PRESET_VPN_CLIENT) в тестовой схеме не применяется.
 """
 
 from typing import List, Dict, Any
@@ -286,12 +289,16 @@ PRESETS_CATALOG = {
 
 
 def get_presets_for_type(node_type_ru: str) -> list:
-    """Возвращает список пресетов для данного типа узла (русское имя)."""
+    """Возвращает список пресетов для данного типа узла (русское имя).
+
+    Коммутатору пресеты маршрутизатора не предлагаются: у маршрутизатора
+    VPN-сервер, правила экрана и IP на портах, которых у коммутатора нет.
+    """
     type_mapping = {
         "АРМ": "ARM",
         "Ноутбук": "ARM",  # те же пресеты
         "Маршрутизатор": "Router",
-        "Коммутатор": "Router",
+        "Коммутатор": "Switch",
         "Сервер": "Server",
         "Сервер виртуализации": "Server",
         "Интернет": "Internet",
@@ -300,22 +307,35 @@ def get_presets_for_type(node_type_ru: str) -> list:
     return PRESETS_CATALOG.get(en_type, [])
 
 
-def apply_preset(node, preset: dict):
+def apply_preset(node, preset: dict, board=None):
     """Применяет пресет к существующему объекту Node.
 
     Заполняет hardware, software, ports, VPN и firewall.
+    Если передана схема (board), адреса портов и туннельный адрес VPN,
+    уже занятые другими узлами схемы, заменяются свободными из той же
+    подсети, а совпадающие MAC — новыми: два узла из одного пресета
+    не получают одинаковые IP и MAC.
     """
     node.properties["hardware"] = list(preset.get("hardware", []))
     node.properties["software"] = list(preset.get("software", []))
 
     if "ports" in preset:
         node.ports = [p.copy() for p in preset["ports"]]
+        if board is not None:
+            assign_free_addresses(node.ports, board, exclude_node_id=node.id)
 
+    apply_preset_extras(node, preset, board)
+
+
+def apply_preset_extras(node, preset: dict, board=None):
+    """VPN и межсетевой экран из пресета (без портов и состава узла)."""
     # VPN-сервер
     vpn_srv = preset.get("vpn_server")
     if vpn_srv:
         node.vpn_server_enabled = vpn_srv.get("enabled", False)
         ips = vpn_srv.get("tunnel_ip", "")
+        if ips and board is not None:
+            ips = free_tunnel_address(ips, board, exclude_node_id=node.id)
         node.vpn_server_tunnel_ips = [ips] if ips else []
         node.vpn_server_port = vpn_srv.get("port")
         node.vpn_server_protocol = vpn_srv.get("protocol", "WireGuard")
@@ -328,7 +348,10 @@ def apply_preset(node, preset: dict):
         node.vpn_client_enabled = vpn_cli.get("enabled", False)
         node.vpn_client_server_ip = vpn_cli.get("server_ip", "")
         node.vpn_client_port = vpn_cli.get("port")
-        node.vpn_client_tunnel_ip = vpn_cli.get("tunnel_ip", "")
+        tunnel = vpn_cli.get("tunnel_ip", "")
+        if tunnel and board is not None:
+            tunnel = free_tunnel_address(tunnel, board, exclude_node_id=node.id)
+        node.vpn_client_tunnel_ip = tunnel
         node.vpn_client_protocol = vpn_cli.get("protocol", "WireGuard")
 
     # Фаервол (поддержка нового формата Source → Destination)
@@ -336,7 +359,6 @@ def apply_preset(node, preset: dict):
     if fw:
         node.firewall_enabled = fw.get("enabled", False)
         from models.firewall import FirewallRule
-        from utils.generators import uid
         rules = []
         for r in fw.get("rules", []):
             # from_dict поддерживает оба формата (старый и новый)
@@ -348,4 +370,89 @@ def apply_preset(node, preset: dict):
             "profiles": {},
             "firewall_enabled": node.firewall_enabled,
             "notification_enabled": True,
+            "default_policy": fw.get("default_policy", "allow"),
         }
+
+
+# ===================================================================
+# Свободные адреса для новых узлов (пресеты, дублирование)
+# ===================================================================
+
+def used_addresses(board, exclude_node_id=None):
+    """Занятые на схеме IP портов и MAC (MAC — в нижнем регистре)."""
+    ips, macs = set(), set()
+    for n in getattr(board, "nodes", []):
+        if exclude_node_id is not None and n.id == exclude_node_id:
+            continue
+        for p in n.ports:
+            ip = str(p.get("ip_address", "") or "").strip()
+            if ip:
+                ips.add(ip)
+            mac = str(p.get("mac_address", "") or "").strip().lower()
+            if mac:
+                macs.add(mac)
+    return ips, macs
+
+
+def used_tunnel_addresses(board, exclude_node_id=None):
+    """Туннельные адреса VPN, занятые на схеме."""
+    used = set()
+    for n in getattr(board, "nodes", []):
+        if exclude_node_id is not None and n.id == exclude_node_id:
+            continue
+        for t in list(getattr(n, "vpn_server_tunnel_ips", []) or []) + [getattr(n, "vpn_client_tunnel_ip", "")]:
+            if t:
+                used.add(str(t).split("/")[0].strip())
+    return used
+
+
+def free_tunnel_address(ip_with_mask: str, board, exclude_node_id=None, force: bool = False) -> str:
+    """Туннельный адрес VPN, свободный на схеме (в той же туннельной сети)."""
+    from utils.network_utils import find_free_ip
+    if "/" not in str(ip_with_mask):
+        return ip_with_mask
+    ip, mask = str(ip_with_mask).split("/", 1)
+    used = used_tunnel_addresses(board, exclude_node_id)
+    if force:
+        used.add(ip.strip())
+    free = find_free_ip(ip.strip(), mask.strip(), used, keep_if_free=not force)
+    return f"{free}/{mask.strip()}" if free else ip_with_mask
+
+
+def assign_free_addresses(ports, board, exclude_node_id=None, force_new_mac: bool = False):
+    """Заменяет занятые на схеме IP и MAC портов свободными.
+
+    IP ищется в той же подсети; порты с одинаковым IP (коммутируемая группа)
+    получают одинаковый новый адрес. MAC — случайный локально
+    администрируемый unicast.
+
+    Returns:
+        Список портов, для которых свободного адреса в подсети не нашлось
+        (их IP очищен).
+    """
+    from utils.network_utils import find_free_ip
+    from utils.generators import generate_local_unicast_mac
+    used_ips, used_macs = used_addresses(board, exclude_node_id)
+    ip_map = {}
+    no_room = []
+    for port in ports:
+        ip = str(port.get("ip_address", "") or "").strip()
+        mask = str(port.get("subnet_mask", "") or "").strip()
+        if ip:
+            if ip not in ip_map:
+                if ip in used_ips:
+                    new_ip = find_free_ip(ip, mask or "24", used_ips | set(ip_map.values()))
+                    ip_map[ip] = new_ip or ""
+                    if not new_ip:
+                        no_room.append(port.get("name", port.get("port_id", "")))
+                else:
+                    ip_map[ip] = ip
+            port["ip_address"] = ip_map[ip]
+            if ip_map[ip]:
+                used_ips.add(ip_map[ip])
+        mac = str(port.get("mac_address", "") or "").strip()
+        if mac and (force_new_mac or mac.lower() in used_macs):
+            port["mac_address"] = generate_local_unicast_mac(used_macs, upper=mac.isupper())
+        if port.get("mac_address"):
+            used_macs.add(str(port["mac_address"]).lower())
+    return no_room

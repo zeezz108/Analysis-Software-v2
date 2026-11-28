@@ -21,67 +21,73 @@
 ----------------------
 Критичность V по методике ФСТЭК: она требует поиска по базам CVE и БДУ
 почти на два гигабайта. Поиск идёт здесь, в фоновом потоке с прогрессом,
-и готовые оценки вкладываются в страницу числами. Занимает это около
-десяти секунд на трёх узлах.
+и готовые оценки вкладываются в страницу числами.
+
+Поиск — только через database.vuln_lookup.lookup_component_vulns, как во
+всех окнах, показатель P — только is_internet_facing(node, board). Один и
+тот же компонент в пределах запуска окна не ищется повторно (models.kka.
+VulnSearch), точки входа и компоненты без CPE не ищутся вовсе.
 """
 
 import os
 import queue
-import re
 import tempfile
 import threading
-import webbrowser
 from tkinter import messagebox
-from typing import Dict, Set, Tuple
+from typing import Callable, Dict, Optional, Set, Tuple
 
 import customtkinter as ctk
 
 from models.topology_graph import TopologyGraph, build_topology_graph
+from utils.page_window import open_page
 from utils.kka_html import build_kka_html
 from utils.theme import color, sp
 
-__all__ = ["show_kka_routes"]
+__all__ = ["show_kka_routes", "assess_topology"]
 
 
-_CWE_RE = re.compile(r"\d{1,4}")
+def assess_topology(graph: TopologyGraph, board, search,
+                    progress: Optional[Callable[[int, int], None]] = None
+                    ) -> Tuple[Dict[str, object], Dict[str, Set[int]]]:
+    """Оценивает критичность V компонентов графа топологии.
 
+    Args:
+        graph: граф компонентов всей топологии
+        board: схема сети (узлы-владельцы вершин)
+        search: models.kka.VulnSearch — поиск с кешем на запуск окна
+        progress: необязательный отчёт о ходе: (сделано, всего)
 
-def _cwe_set(cves) -> Set[int]:
-    """Номера CWE из выборки уязвимостей — по ним подбираются цели этапов."""
-    found: Set[int] = set()
-    for cve in cves or []:
-        raw = cve.get("cwe_id") or cve.get("cwe") or ""
-        for piece in _CWE_RE.findall(str(raw)):
-            found.add(int(piece))
-    return found
+    Returns:
+        (оценки FSTECAssessment по id вершины, классы CWE по id вершины)
+    """
+    from models.fstec_criticality import assess_component
+    from models.kka import SEARCHABLE_TYPES, cwe_numbers
 
+    nodes = {node.id: node for node in board.nodes}
+    assessments: Dict[str, object] = {}
+    cwe_map: Dict[str, Set[int]] = {}
 
-def _lookup(vertex, cve_db, bdu_db, extract_cpe, protocol_cpe, level_filter):
-    """Ищет уязвимости одного компонента с отбором по уровню модели УБИ."""
-    raw = []
-    if vertex.component_type == "protocol":
-        cpe = protocol_cpe(vertex.name)
-        if cpe:
-            raw = cve_db.get_cves_for_component(cpe["vendor"], cpe["product"])
-    elif vertex.component_type in ("hardware", "software", "peripheral"):
-        key = (vertex.name.split(":", 1)[1].strip()
-               if ":" in vertex.name else vertex.name)
-        cpe = extract_cpe(key)
-        if cpe and cpe.get("vendor"):
-            raw = cve_db.get_cves_for_component(
-                cpe["vendor"], cpe.get("product"), cpe.get("version"))
-
-    if not raw:
-        return [], {}
-
-    cves = level_filter(raw, vertex.level_code, vertex.name, limit=10)
-    if not cves:
-        return [], {}
-
-    records = {}
-    if getattr(bdu_db, "available", False):
-        records = bdu_db.get_many_by_cve([c.get("cve_id", "") for c in cves])
-    return cves, records
+    items = list(graph.vertices.items())
+    for index, (vid, vertex) in enumerate(items):
+        if progress is not None and index % 10 == 0:
+            progress(index + 1, len(items))
+        # Точки входа — физические порты, CPE у них нет; прочие типы вне
+        # контракта поиска тоже пропускаются, не открывая базу
+        if vertex.is_entry_point or vertex.component_type not in SEARCHABLE_TYPES:
+            continue
+        node = nodes.get(vertex.node_id)
+        # Сама ОС узла ищется как ОС — так же, как в схеме ЭМВОС и паспорте
+        ctype = ("os" if getattr(vertex, "category", "") == "os"
+                 else vertex.component_type)
+        found = search.lookup(vertex.name, ctype, vertex.level_code, node)
+        if not found.cves:
+            continue
+        assessments[vid] = assess_component(
+            vertex.node_type, found.cves, search.internet_facing(node),
+            vulnerable_percent=search.vulnerable_percent(node),
+            bdu_records=found.bdu_records or {})
+        cwe_map[vid] = cwe_numbers(found.cves)
+    return assessments, cwe_map
 
 
 class _Progress:
@@ -120,13 +126,6 @@ class _Progress:
         self._bar.set(0.0)
         self._bar.pack()
 
-        ctk.CTkLabel(
-            frame,
-            text="Схема откроется в браузере: там выбираются\n"
-                 "точка входа ω и цель, маршруты пересчитываются на месте.",
-            font=("Segoe UI", sp(10)), justify="left",
-            text_color=color("text_muted")).pack(anchor="w", pady=(sp(12), 0))
-
         self.window.update_idletasks()
         self._centre()
         self._start()
@@ -147,52 +146,17 @@ class _Progress:
 
         def worker():
             try:
-                from database.bdu_db import BDUDatabase
-                from database.cve_db import CVEDatabase
-                from models.fstec_criticality import assess_component
-                from utils.cpe_utils import (extract_cpe_components,
-                                             get_protocol_cpe)
-                from utils.level_filter import filter_cves_by_level
+                from models.kka import VulnSearch
 
-                cve_db = CVEDatabase()
-                bdu_db = BDUDatabase()
-
-                # Один и тот же компонент встречается на многих узлах —
-                # результат кешируется по (уровень, имя), иначе поиск
-                # занял бы минуты вместо секунд
-                cache: Dict[Tuple[str, str], Tuple[list, dict]] = {}
-
-                internet_facing = {
-                    n.id for n in self.board.nodes
-                    if n.type in ("Router", "Internet")
-                }
-
-                items = list(self.graph.vertices.items())
-                for index, (vid, vertex) in enumerate(items):
-                    if index % 10 == 0:
-                        q.put(("progress", index + 1, len(items)))
-
-                    if vertex.is_entry_point:
-                        continue
-
-                    key = (vertex.level_code, vertex.name)
-                    if key in cache:
-                        cves, bdu_records = cache[key]
-                    else:
-                        cves, bdu_records = _lookup(
-                            vertex, cve_db, bdu_db, extract_cpe_components,
-                            get_protocol_cpe, filter_cves_by_level)
-                        cache[key] = (cves, bdu_records)
-
-                    if not cves:
-                        continue
-
-                    assessment = assess_component(
-                        vertex.node_type, cves,
-                        is_internet_facing=vertex.node_id in internet_facing,
-                        bdu_records=bdu_records)
-                    q.put(("vertex", vid, assessment, _cwe_set(cves)))
-
+                # Базы открываются один раз, поиск кешируется на весь
+                # запуск окна: (имя, тип, код уровня, узел)
+                search = VulnSearch(self.board)
+                assessments, cwe_map = assess_topology(
+                    self.graph, self.board, search,
+                    progress=lambda done, total: q.put(
+                        ("progress", done, total)))
+                for vid, assessment in assessments.items():
+                    q.put(("vertex", vid, assessment, cwe_map.get(vid, set())))
                 q.put(("done",))
             except Exception as exc:      # noqa: BLE001 — показываем пользователю
                 q.put(("error", str(exc)))
@@ -245,7 +209,7 @@ class _Progress:
             path = os.path.join(tempfile.gettempdir(), "kka_routes.html")
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(page)
-            webbrowser.open("file:///" + path.replace("\\", "/"))
+            open_page(path, "Маршруты УБИ")
         except Exception as exc:      # noqa: BLE001 — показываем пользователю
             messagebox.showerror(
                 "Маршруты УБИ", "Не удалось построить схему: " + str(exc))

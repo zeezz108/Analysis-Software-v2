@@ -462,12 +462,28 @@ class VPNConfigDialog:
 
         return None
 
+    def _find_peer(self, server_ip: str, port: str, client_protocol: str):
+        """Ищет сервер для клиента. Возвращает (узел или None, текст проблемы)."""
+        server_node = self.find_vpn_server()
+        if not server_node:
+            return None, "Сервер не найден (проверьте IP и порт)"
+        server_port = getattr(server_node, 'vpn_server_port', None)
+        if not (server_port and str(server_port) == port):
+            return None, f"Порт не совпадает (нужен {server_port})"
+        server_protocol = getattr(server_node, "vpn_server_protocol", "") or ""
+        if client_protocol and server_protocol and client_protocol != server_protocol:
+            return None, f"Протокол не совпадает: клиент {client_protocol}, сервер {server_protocol}"
+        return server_node, ""
+
     def check_connection(self):
         """Проверяет, установлено ли соединение с VPN-сервером.
 
         Помимо совпадения IP и порта, требует совпадения VPN-протокола
         между клиентом и сервером — в реальности туннель не поднимается
         при разных протоколах (промт 8 №3).
+
+        Только показывает результат: настройки узла меняются лишь по кнопке
+        «Сохранить» (иначе «Отмена» не отменяла бы привязку к серверу).
         """
         if not self.client_enabled_var.get():
             self.connection_status_var.set("Клиент отключён")
@@ -486,41 +502,15 @@ class VPNConfigDialog:
             self.status_label.configure(text_color="red")
             return
 
-        # Ищем сервер с таким же VPN IP и портом
-        server_node = self.find_vpn_server()
-
-        if not server_node:
-            self.connection_status_var.set("❌ Сервер не найден (проверьте IP и порт)")
-            self.status_label.configure(text_color="red")
-            self.node.vpn_client_peer_id = None
-            self.node.vpn_client_peer_ip = ""
-            return
-
-        server_port = getattr(server_node, 'vpn_server_port', None)
-        if not (server_port and str(server_port) == client_port):
-            self.connection_status_var.set(f"❌ Порт не совпадает (нужен {server_port})")
-            self.status_label.configure(text_color="red")
-            self.node.vpn_client_peer_id = None
-            self.node.vpn_client_peer_ip = ""
-            return
-
-        # Проверка совпадения VPN-протокола на обеих сторонах туннеля
         client_protocol = self.client_protocol_var.get() if hasattr(self, "client_protocol_var") else ""
-        server_protocol = getattr(server_node, "vpn_server_protocol", "") or ""
-        if client_protocol and server_protocol and client_protocol != server_protocol:
-            self.connection_status_var.set(
-                f"❌ Протокол не совпадает: клиент {client_protocol}, сервер {server_protocol}"
-            )
+        server_node, problem = self._find_peer(server_ip, client_port, client_protocol)
+        if not server_node:
+            self.connection_status_var.set(f"❌ {problem}")
             self.status_label.configure(text_color="red")
-            self.node.vpn_client_peer_id = None
-            self.node.vpn_client_peer_ip = ""
             return
 
         self.connection_status_var.set(f"✅ Подключено к {server_node.name}")
         self.status_label.configure(text_color="green")
-        # Сохраняем ID сервера для связи
-        self.node.vpn_client_peer_id = server_node.id
-        self.node.vpn_client_peer_ip = server_ip
 
     def fill_test_data(self):
         """Заполняет поля VPN-клиента и VPN-сервера тестовыми данными
@@ -560,7 +550,7 @@ class VPNConfigDialog:
 
         # Если оба блока включены — сразу проверим соединение
         if self.client_enabled_var.get():
-            self.dialog.after(100, self.check_connection)
+            self._check_connection_later()
 
     def on_client_toggle(self):
         """Включает/выключает настройки клиента."""
@@ -569,10 +559,23 @@ class VPNConfigDialog:
 
         # Если клиент включается, автоматически проверяем соединение
         if enabled:
-            self.dialog.after(100, self.check_connection)
+            self._check_connection_later()
 
         for widget in self.client_settings.winfo_children():
             self._set_widgets_state(widget, enabled)
+
+    def _check_connection_later(self):
+        """Отложенная проверка соединения (окно могло уже закрыться)."""
+        def run():
+            try:
+                if self.dialog.winfo_exists():
+                    self.check_connection()
+            except tk.TclError:
+                pass
+        try:
+            self.dialog.after(100, run)
+        except tk.TclError:
+            pass
 
     def on_server_toggle(self):
         """Включает/выключает настройки сервера."""
@@ -595,122 +598,144 @@ class VPNConfigDialog:
             for child in widget.winfo_children():
                 self._set_widgets_state(child, enabled)
 
+    @staticmethod
+    def _parse_port(text: str):
+        try:
+            value = int(text)
+        except ValueError:
+            return None
+        return value if 1 <= value <= 65535 else None
+
+    def _collect_client(self) -> Optional[Dict[str, Any]]:
+        """Проверяет блок «VPN-клиент». Возвращает настройки или None (ошибка показана)."""
+        if not self.client_enabled_var.get():
+            return {"enabled": False}
+        title = "Ошибка в блоке «VPN-клиент»"
+        server_ip = self.client_server_ip.get().strip()
+        if not server_ip or not validate_ip(server_ip):
+            messagebox.showerror(title, "Введите корректный VPN IP сервера, к которому "
+                                        "подключается клиент (например, 10.8.0.1).")
+            return None
+        port = self.client_port.get().strip()
+        if not port:
+            messagebox.showerror(title, "Введите порт VPN-сервера, к которому подключается клиент.")
+            return None
+        port_int = self._parse_port(port)
+        if port_int is None:
+            messagebox.showerror(title, "Порт сервера должен быть числом от 1 до 65535.")
+            return None
+        virtual_ip = self.client_virtual_ip.get().strip()
+        virtual_mask = self.client_virtual_mask.get().strip()
+        if not virtual_ip or not validate_ip(virtual_ip):
+            messagebox.showerror(title, "Введите корректный собственный VPN IP узла-клиента "
+                                        "(например, 10.8.0.2).")
+            return None
+        if not virtual_mask or not validate_mask(virtual_mask):
+            messagebox.showerror(title, "Введите корректную маску туннеля клиента (число 0–32).")
+            return None
+
+        # Привязка к серверу: совпадение IP, порта и VPN-протокола
+        # (промт 8 №3 — разные протоколы не могут поднять туннель)
+        client_protocol = self.client_protocol_var.get() or VPN_DEFAULT_PROTOCOL
+        server_node, problem = self._find_peer(server_ip, port, client_protocol)
+        if server_node is None and problem.startswith("Протокол"):
+            messagebox.showwarning(
+                "Протокол не совпадает",
+                f"{problem}.\nТуннель не будет установлен — сначала выровняйте протокол.")
+        return {
+            "enabled": True,
+            "server_ip": server_ip,
+            "port": port_int,
+            "tunnel_ip": f"{virtual_ip}/{virtual_mask}",
+            "protocol": client_protocol,
+            "peer_id": server_node.id if server_node else None,
+            "peer_ip": server_ip if server_node else "",
+        }
+
+    def _collect_server(self) -> Optional[Dict[str, Any]]:
+        """Проверяет блок «VPN-сервер». Возвращает настройки или None (ошибка показана)."""
+        if not self.server_enabled_var.get():
+            return {"enabled": False}
+        title = "Ошибка в блоке «VPN-сервер»"
+        virtual_ip = self.server_virtual_ip.get().strip()
+        virtual_mask = self.server_virtual_mask.get().strip()
+        if not virtual_ip or not validate_ip(virtual_ip):
+            messagebox.showerror(title, "Введите корректный собственный VPN IP этого сервера "
+                                        "(адрес сервера в туннеле, например 10.8.0.1).")
+            return None
+        if not virtual_mask or not validate_mask(virtual_mask):
+            messagebox.showerror(title, "Введите корректную маску туннельной сети сервера (число 0–32).")
+            return None
+        port = self.server_port.get().strip()
+        if not port:
+            messagebox.showerror(title, "Введите порт, на котором сервер принимает подключения.")
+            return None
+        port_int = self._parse_port(port)
+        if port_int is None:
+            messagebox.showerror(title, "Порт сервера должен быть числом от 1 до 65535.")
+            return None
+        network = self.server_network.get().strip()
+        network_mask = self.server_network_mask.get().strip()
+        if network and not validate_ip(network):
+            messagebox.showerror(title, "Введите корректный IP внутренней сети сервера.")
+            return None
+        if network_mask and not validate_mask(network_mask):
+            messagebox.showerror(title, "Введите корректную маску внутренней сети сервера (число 0–32).")
+            return None
+        if network and not network_mask:
+            messagebox.showerror(title, "Укажите маску внутренней сети сервера (число 0–32).")
+            return None
+        return {
+            "enabled": True,
+            "tunnel_ips": [f"{virtual_ip}/{virtual_mask}"],
+            "port": port_int,
+            "remote_network": network,
+            "remote_mask": network_mask,
+            "protocol": self.server_protocol_var.get() or VPN_DEFAULT_PROTOCOL,
+        }
+
     def save_vpn(self):
-        """Сохраняет настройки VPN."""
-        # Сохраняем настройки клиента
-        if self.client_enabled_var.get():
-            server_ip = self.client_server_ip.get().strip()
-            if not server_ip or not validate_ip(server_ip):
-                messagebox.showerror("Ошибка", "Введите корректный VPN IP сервера!")
-                return
+        """Сохраняет настройки VPN.
 
-            port = self.client_port.get().strip()
-            if not port:
-                messagebox.showerror("Ошибка", "Введите порт сервера!")
-                return
-            try:
-                port_int = int(port)
-                if not (1 <= port_int <= 65535):
-                    raise ValueError
-            except ValueError:
-                messagebox.showerror("Ошибка", "Порт должен быть числом от 1 до 65535!")
-                return
+        Сначала проверяются оба блока, и только если ошибок нет — настройки
+        записываются в узел. Ошибка в блоке сервера больше не оставляет
+        узел с уже изменённым клиентом.
+        """
+        client = self._collect_client()
+        if client is None:
+            return
+        server = self._collect_server()
+        if server is None:
+            return
 
-            # Пытаемся привязать клиента к серверу. Успешная привязка
-            # требует совпадения IP+порта И одного и того же VPN-протокола
-            # (промт 8 №3 — разные протоколы не могут поднять туннель).
-            client_protocol = self.client_protocol_var.get() or VPN_DEFAULT_PROTOCOL
-            server_node = self.find_vpn_server()
-            peer_ok = False
-            if server_node:
-                server_port = getattr(server_node, 'vpn_server_port', None)
-                server_protocol = getattr(server_node, 'vpn_server_protocol', '') or ''
-                if server_port and str(server_port) == port:
-                    if server_protocol and server_protocol != client_protocol:
-                        messagebox.showwarning(
-                            "Протокол не совпадает",
-                            f"На сервере «{server_node.name}» настроен протокол "
-                            f"{server_protocol}, а клиент использует {client_protocol}.\n"
-                            f"Туннель не будет установлен — сначала выровняйте протокол."
-                        )
-                    else:
-                        self.node.vpn_client_peer_id = server_node.id
-                        self.node.vpn_client_peer_ip = server_ip
-                        peer_ok = True
-            if not peer_ok:
-                self.node.vpn_client_peer_id = None
-                self.node.vpn_client_peer_ip = ""
-
-            virtual_ip = self.client_virtual_ip.get().strip()
-            virtual_mask = self.client_virtual_mask.get().strip()
-
-            if not virtual_ip or not validate_ip(virtual_ip):
-                messagebox.showerror("Ошибка", "Введите корректный VPN IP узла (клиента)!")
-                return
-
-            if not virtual_mask or not validate_mask(virtual_mask):
-                messagebox.showerror("Ошибка", "Введите корректную маску (0-32)!")
-                return
-
-            self.node.vpn_client_enabled = True
-            self.node.vpn_client_server_ip = server_ip
-            self.node.vpn_client_port = port_int
-            self.node.vpn_client_tunnel_ip = f"{virtual_ip}/{virtual_mask}"
-            self.node.vpn_client_protocol = self.client_protocol_var.get() or VPN_DEFAULT_PROTOCOL
+        node = self.node
+        if client["enabled"]:
+            node.vpn_client_enabled = True
+            node.vpn_client_server_ip = client["server_ip"]
+            node.vpn_client_port = client["port"]
+            node.vpn_client_tunnel_ip = client["tunnel_ip"]
+            node.vpn_client_protocol = client["protocol"]
+            node.vpn_client_peer_id = client["peer_id"]
+            node.vpn_client_peer_ip = client["peer_ip"]
         else:
-            self.node.vpn_client_enabled = False
-            self.node.vpn_client_server_ip = ""
-            self.node.vpn_client_port = None
-            self.node.vpn_client_tunnel_ip = ""
+            node.vpn_client_enabled = False
+            node.vpn_client_server_ip = ""
+            node.vpn_client_port = None
+            node.vpn_client_tunnel_ip = ""
 
-        # Сохраняем настройки сервера
-        if self.server_enabled_var.get():
-            virtual_ip = self.server_virtual_ip.get().strip()
-            virtual_mask = self.server_virtual_mask.get().strip()
-
-            if not virtual_ip or not validate_ip(virtual_ip):
-                messagebox.showerror("Ошибка", "Введите корректный VPN IP сервера!")
-                return
-
-            if not virtual_mask or not validate_mask(virtual_mask):
-                messagebox.showerror("Ошибка", "Введите корректную маску (0-32)!")
-                return
-
-            port = self.server_port.get().strip()
-            if not port:
-                messagebox.showerror("Ошибка", "Введите порт сервера!")
-                return
-            try:
-                port_int = int(port)
-                if not (1 <= port_int <= 65535):
-                    raise ValueError
-            except ValueError:
-                messagebox.showerror("Ошибка", "Порт должен быть числом от 1 до 65535!")
-                return
-
-            network = self.server_network.get().strip()
-            network_mask = self.server_network_mask.get().strip()
-
-            if network and not validate_ip(network):
-                messagebox.showerror("Ошибка", "Введите корректный IP внутренней сети!")
-                return
-
-            if network_mask and not validate_mask(network_mask):
-                messagebox.showerror("Ошибка", "Введите корректную маску внутренней сети (0-32)!")
-                return
-
-            self.node.vpn_server_enabled = True
-            self.node.vpn_server_tunnel_ips = [f"{virtual_ip}/{virtual_mask}"]
-            self.node.vpn_server_port = port_int
-            self.node.vpn_server_remote_network = network
-            self.node.vpn_server_remote_mask = network_mask
-            self.node.vpn_server_protocol = self.server_protocol_var.get() or VPN_DEFAULT_PROTOCOL
+        if server["enabled"]:
+            node.vpn_server_enabled = True
+            node.vpn_server_tunnel_ips = list(server["tunnel_ips"])
+            node.vpn_server_port = server["port"]
+            node.vpn_server_remote_network = server["remote_network"]
+            node.vpn_server_remote_mask = server["remote_mask"]
+            node.vpn_server_protocol = server["protocol"]
         else:
-            self.node.vpn_server_enabled = False
-            self.node.vpn_server_tunnel_ips = []
-            self.node.vpn_server_port = None
-            self.node.vpn_server_remote_network = ""
-            self.node.vpn_server_remote_mask = ""
+            node.vpn_server_enabled = False
+            node.vpn_server_tunnel_ips = []
+            node.vpn_server_port = None
+            node.vpn_server_remote_network = ""
+            node.vpn_server_remote_mask = ""
 
         self.result = self.node
         self.dialog.destroy()

@@ -90,27 +90,26 @@ class NetworkPort:
         if self.port_type == "usb" or other_port.port_type == "usb":
             return False, "USB порты не участвуют в сетевых соединениях"
 
-        # Проверка, не заняты ли порты
-        if self.connected_to is not None:
-            return False, f"Порт {self.name} уже занят"
-        if other_port.connected_to is not None and other_port.port_type != "wifi":
-            return False, f"Порт {other_port.name} уже занят"
-
-        # Для Wi-Fi особая проверка
+        # Для Wi-Fi особая проверка: точка доступа обслуживает несколько
+        # клиентов (точка-многоточка), клиент подключается к одной точке
         if self.port_type == "wifi" or other_port.port_type == "wifi":
             if self.port_type == "wifi" and other_port.port_type == "wifi":
                 if self.wifi_role == "ap" and other_port.wifi_role == "client":
-                    if len(self.connected_clients) > 0:
-                        return False, f"Точка доступа {self.name} уже имеет клиентов"
-                    return True, "OK"
+                    ap, client = self, other_port
                 elif self.wifi_role == "client" and other_port.wifi_role == "ap":
-                    if len(other_port.connected_clients) > 0:
-                        return False, f"Точка доступа {other_port.name} уже имеет клиентов"
-                    return True, "OK"
+                    ap, client = other_port, self
                 else:
                     return False, "Для Wi-Fi соединения нужны порты с ролями AP и Client"
-            else:
-                return False, "Нельзя соединить Wi-Fi порт с проводным портом"
+                if client.connected_to_ap:
+                    return False, f"Клиент {client.name} уже подключён к точке доступа"
+                return True, "OK"
+            return False, "Нельзя соединить Wi-Fi порт с проводным портом"
+
+        # Проверка, не заняты ли порты
+        if self.connected_to is not None:
+            return False, f"Порт {self.name} уже занят"
+        if other_port.connected_to is not None:
+            return False, f"Порт {other_port.name} уже занят"
 
         # Для Ethernet и PON - проверяем совместимость
         if self.port_type != other_port.port_type:
@@ -160,10 +159,27 @@ class NetworkPort:
 
         if port.port_type == "wifi":
             port.wifi_role = data.get("wifi_role")
-            port.connected_clients = data.get("connected_clients", [])
+            port.connected_clients = normalize_wifi_clients(data.get("connected_clients"))
             port.connected_to_ap = data.get("connected_to_ap")
 
         return port
+
+
+def normalize_wifi_clients(value) -> List[Dict[str, str]]:
+    """Список клиентов точки доступа в едином виде.
+
+    В старых схемах у точки доступа мог быть один клиент — словарь, а не
+    список; встречается и None. Возвращает список словарей {node_id, port_id}.
+    """
+    if not value:
+        return []
+    if isinstance(value, dict):
+        value = [value]
+    result = []
+    for item in value:
+        if isinstance(item, dict) and item.get("node_id"):
+            result.append({"node_id": item.get("node_id"), "port_id": item.get("port_id")})
+    return result
 
 
 @dataclass
@@ -475,7 +491,8 @@ class Node:
                 continue
 
             if p["port_type"] == "wifi":
-                if (p.get("wifi_role") == "ap" and len(p.get("connected_clients", [])) == 0) or \
+                # Точка доступа принимает новых клиентов и при уже подключённых
+                if p.get("wifi_role") == "ap" or \
                         (p.get("wifi_role") == "client" and p.get("connected_to_ap") is None):
                     result.append(p)
             else:
@@ -594,6 +611,8 @@ class Node:
             vpn_client_peer_ip=data.get("vpn_client_peer_ip", ""),
             vpn_client_remote_network=data.get("vpn_client_remote_network", ""),
             vpn_client_remote_mask=data.get("vpn_client_remote_mask", ""),
+            vpn_client_server_ip=data.get("vpn_client_server_ip", "") or "",
+            vpn_client_port=data.get("vpn_client_port"),
             vpn_client_protocol=data.get("vpn_client_protocol", "WireGuard"),
             vpn_server_enabled=data.get("vpn_server_enabled", False),
             vpn_server_tunnel_ips=data.get("vpn_server_tunnel_ips", []),
@@ -601,13 +620,19 @@ class Node:
             vpn_server_real_ip=data.get("vpn_server_real_ip", ""),
             vpn_server_remote_network=data.get("vpn_server_remote_network", ""),
             vpn_server_remote_mask=data.get("vpn_server_remote_mask", ""),
+            vpn_server_port=data.get("vpn_server_port"),
             vpn_server_protocol=data.get("vpn_server_protocol", "WireGuard"),
             properties=data.get("properties", {"hardware": [], "software": [], "network": []}),
-            ports=data.get("ports", []),
+            ports=[dict(p) for p in data.get("ports", []) if isinstance(p, dict)],
             physical_port_count=data.get("physical_port_count", 0),
             virtual_machines=data.get("virtual_machines", []),
             routing_table=data.get("routing_table", [])
         )
+
+        # Список клиентов точки доступа — в едином виде (старые схемы)
+        for port in node.ports:
+            if port.get("port_type") == "wifi" and port.get("wifi_role") == "ap":
+                port["connected_clients"] = normalize_wifi_clients(port.get("connected_clients"))
 
         return node
 

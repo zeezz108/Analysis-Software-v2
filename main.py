@@ -4,6 +4,15 @@
 Точка входа в программу
 """
 
+import sys
+
+# Окно схемы (utils/page_window.py) — отдельный процесс. В собранном exe
+# он запускается тем же exe с ключом --page-window: разбираем ключ до
+# заставки и тяжёлых импортов, иначе вместо окна схемы откроется программа.
+if len(sys.argv) > 1 and sys.argv[1] == "--page-window":
+    from utils.page_window import main as _page_window_main
+    sys.exit(_page_window_main(sys.argv[1:]))
+
 import ctypes
 import customtkinter as ctk
 from tkinter import messagebox
@@ -32,12 +41,33 @@ if sys.platform == "win32":
 # ---------------------------------------------------------------------------
 _original_deletecommand = tk.Misc.deletecommand
 
+
+def _maximize(window) -> None:
+    """Разворачивает окно на весь экран.
+
+    state("zoomed") есть только в Windows и macOS; в Linux вместо него
+    атрибут -zoomed. Без запасного варианта программа на Linux падала
+    на первом же окне (это мешало и автоматическим проверкам).
+    """
+    try:
+        window.state("zoomed")
+    except Exception:      # noqa: BLE001 — не Windows
+        try:
+            window.attributes("-zoomed", True)
+        except Exception:  # noqa: BLE001 — оставим обычный размер
+            pass
+
 def _safe_deletecommand(self, name):
     if self._tclCommands is None:
         return
     _original_deletecommand(self, name)
 
 tk.Misc.deletecommand = _safe_deletecommand
+
+# Отложенные вызовы CustomTkinter к уже закрытым окнам («bad window path
+# name» в консоли, когда окно загрузки закрывается сразу после открытия)
+from utils.tk_patches import apply as _apply_tk_patches
+_apply_tk_patches()
 
 
 APP_TITLE = ("Автоматизированная система "
@@ -64,7 +94,7 @@ def show_splash_and_load(on_complete):
     pos_x = (screen_w - splash_w) // 2
     pos_y = (screen_h - splash_h) // 2
     # splash.geometry(f"{splash_w}x{splash_h}+{pos_x}+{pos_y}")
-    splash.state("zoomed")
+    _maximize(splash)
     splash.configure(fg_color="#1a1a2e")
 
     # Название программы (единственная надпись сверху)
@@ -272,7 +302,7 @@ def main():
 
         root.deiconify()
         # Отложенный zoomed — обход бага CustomTkinter
-        root.after(50, lambda: root.state('zoomed'))
+        root.after(50, lambda: _maximize(root))
 
         from views.canvas_view import CanvasView
         from models.zone import Board

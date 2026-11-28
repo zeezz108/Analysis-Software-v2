@@ -216,14 +216,24 @@ class Board:
         Args:
             zone_subtype: Подтип зоны ("ТИМ1 - ЛВС", "ТИМ2 - ЦОД", "ТИМ3 - Удаленный пользователь")
 
+        Номер — наименьший свободный среди зон этого подтипа: после удаления
+        зоны номера не повторяются (раньше бралось «количество + 1», и после
+        удаления первой из двух зон новая получала номер второй).
+
         Returns:
             Следующий номер для этого подтипа
         """
-        count = 0
+        used = set()
         for zone in self.zones:
-            if zone.zone_type == "tim" and hasattr(zone, 'zone_subtype') and zone.zone_subtype == zone_subtype:
-                count += 1
-        return count + 1
+            if zone.zone_type == "tim" and getattr(zone, 'zone_subtype', None) == zone_subtype:
+                try:
+                    used.add(int(zone.zone_number))
+                except (TypeError, ValueError):
+                    continue
+        number = 1
+        while number in used:
+            number += 1
+        return number
 
     def create_free_zone(self):
         """Создаёт свободную зону для размещения Интернет-узлов."""
@@ -298,13 +308,161 @@ class Board:
         """
         Удаляет узел и все связанные с ним связи.
 
+        Порты соседей освобождаются, у точки доступа Wi-Fi удаляется клиент,
+        у VPN-клиентов — ссылка на удалённый сервер.
+
         Args:
             node_id: ID удаляемого узла
         """
-        # Удаляем все связи, связанные с узлом
-        self.links = [l for l in self.links if l.a.id != node_id and l.b.id != node_id]
+        for link in [l for l in self.links if l.a.id == node_id or l.b.id == node_id]:
+            self.remove_link(link)
 
         self.nodes = [n for n in self.nodes if n.id != node_id]
+        self._forget_node_references(node_id)
+
+    def _forget_node_references(self, node_id: str) -> None:
+        """Убирает ссылки на узел из портов и VPN-настроек оставшихся узлов."""
+        from models.node import normalize_wifi_clients
+        for n in self.nodes:
+            for p in n.ports:
+                if p.get("connected_to") == node_id:
+                    p["connected_to"] = None
+                    p["connected_port"] = None
+                if p.get("port_type") == "wifi":
+                    clients = normalize_wifi_clients(p.get("connected_clients"))
+                    kept = [c for c in clients if c.get("node_id") != node_id]
+                    if p.get("wifi_role") == "ap" or clients:
+                        p["connected_clients"] = kept
+                    ap = p.get("connected_to_ap")
+                    if isinstance(ap, dict) and ap.get("node_id") == node_id:
+                        p["connected_to_ap"] = None
+            if n.vpn_client_peer_id == node_id:
+                n.vpn_client_peer_id = None
+                n.vpn_client_peer_ip = ""
+            if node_id in (n.vpn_server_clients or []):
+                n.vpn_server_clients = [c for c in n.vpn_server_clients if c != node_id]
+
+    def remove_link(self, link: 'Link') -> bool:
+        """Удаляет одну связь и освобождает её порты."""
+        if link not in self.links:
+            return False
+        self._release_link_ports(link)
+        self.links.remove(link)
+        return True
+
+    @staticmethod
+    def _release_link_ports(link: 'Link') -> None:
+        """Освобождает порты на концах связи."""
+        from models.node import normalize_wifi_clients
+        if link.is_wifi:
+            if link.a.id == link.wifi_ap_node_id:
+                ap_node, client_node = link.a, link.b
+            else:
+                ap_node, client_node = link.b, link.a
+            for port in ap_node.ports:
+                if port.get("port_id") == link.wifi_ap_port_id:
+                    port["connected_clients"] = [
+                        c for c in normalize_wifi_clients(port.get("connected_clients"))
+                        if not (c.get("node_id") == client_node.id
+                                and c.get("port_id") == link.wifi_client_port_id)]
+                    break
+            for port in client_node.ports:
+                if port.get("port_id") == link.wifi_client_port_id:
+                    port["connected_to_ap"] = None
+                    break
+            return
+
+        for node, key, other in ((link.a, "a", link.b), (link.b, "b", link.a)):
+            port_id = (link.ports_connected or {}).get(key)
+            for port in node.ports:
+                if (port_id and port.get("port_id") == port_id) or \
+                        (not port_id and port.get("connected_to") == other.id):
+                    port["connected_to"] = None
+                    port["connected_port"] = None
+                    break
+
+    def repair_port_state(self) -> int:
+        """Приводит состояние портов в соответствие со связями.
+
+        Вызывается при загрузке схемы: в файлах, сохранённых прежними
+        версиями, у портов мог остаться connected_to на удалённый узел или
+        без связи — окно «Свойства» показывало порт свободным, а окно связи —
+        занятым. Источник истины — список связей.
+
+        Returns:
+            Число исправленных записей.
+        """
+        from models.node import normalize_wifi_clients
+        node_ids = {n.id for n in self.nodes}
+        self.links = [l for l in self.links if l.a.id in node_ids and l.b.id in node_ids]
+
+        p2p: Dict[tuple, tuple] = {}
+        ap_clients: Dict[tuple, list] = {}
+        client_ap: Dict[tuple, dict] = {}
+        for link in self.links:
+            if link.is_wifi:
+                if not all([link.wifi_ap_node_id, link.wifi_ap_port_id,
+                            link.wifi_client_node_id, link.wifi_client_port_id]):
+                    continue
+                ap_key = (link.wifi_ap_node_id, link.wifi_ap_port_id)
+                entry = {"node_id": link.wifi_client_node_id, "port_id": link.wifi_client_port_id}
+                if entry not in ap_clients.setdefault(ap_key, []):
+                    ap_clients[ap_key].append(entry)
+                client_ap[(link.wifi_client_node_id, link.wifi_client_port_id)] = {
+                    "node_id": link.wifi_ap_node_id, "port_id": link.wifi_ap_port_id}
+                continue
+            pc = link.ports_connected = dict(link.ports_connected or {})
+            for key, node, other in (("a", link.a, link.b), ("b", link.b, link.a)):
+                if not any(p.get("port_id") == pc.get(key) for p in node.ports):
+                    # Старый файл без номера порта: берём порт, который «смотрит» на соседа
+                    guess = next((p.get("port_id") for p in node.ports
+                                  if p.get("connected_to") == other.id
+                                  and (node.id, p.get("port_id")) not in p2p), None)
+                    if guess:
+                        pc[key] = guess
+                    else:
+                        pc.pop(key, None)
+            if pc.get("a"):
+                p2p[(link.a.id, pc["a"])] = (link.b.id, pc.get("b"))
+            if pc.get("b"):
+                p2p[(link.b.id, pc["b"])] = (link.a.id, pc.get("a"))
+
+        fixed = 0
+        for n in self.nodes:
+            for p in n.ports:
+                key = (n.id, p.get("port_id"))
+                if p.get("port_type") == "wifi":
+                    if p.get("wifi_role") == "ap":
+                        new_clients = ap_clients.get(key, [])
+                        if normalize_wifi_clients(p.get("connected_clients")) != new_clients \
+                                or not isinstance(p.get("connected_clients"), list):
+                            fixed += 1
+                        p["connected_clients"] = list(new_clients)
+                    else:
+                        new_ap = client_ap.get(key)
+                        if p.get("connected_to_ap") != new_ap:
+                            fixed += 1
+                        p["connected_to_ap"] = new_ap
+                if key in p2p:
+                    other, other_port = p2p[key]
+                    if p.get("connected_to") != other or p.get("connected_port") != other_port:
+                        fixed += 1
+                    p["connected_to"] = other
+                    p["connected_port"] = other_port
+                elif p.get("connected_to") is not None or p.get("connected_port") is not None:
+                    p["connected_to"] = None
+                    p["connected_port"] = None
+                    fixed += 1
+
+        for n in self.nodes:
+            if n.vpn_client_peer_id and n.vpn_client_peer_id not in node_ids:
+                n.vpn_client_peer_id = None
+                n.vpn_client_peer_ip = ""
+                fixed += 1
+            if n.vpn_server_clients and any(c not in node_ids for c in n.vpn_server_clients):
+                n.vpn_server_clients = [c for c in n.vpn_server_clients if c in node_ids]
+                fixed += 1
+        return fixed
 
     def to_dict(self) -> Dict[str, Any]:
         """Сериализует всю доску в словарь."""
@@ -348,6 +506,10 @@ class Board:
             link = _Link.from_dict(ld, nodes_dict)
             if link:
                 self.links.append(link)
+
+        # «Зависшие» порты из старых файлов: connected_to на удалённый узел
+        # или без связи, клиенты точки доступа без связи, VPN на удалённый узел
+        self.repair_port_state()
 
     def find_node(self, node_id: str) -> Optional['Node']:
         """
@@ -549,11 +711,9 @@ class Board:
         if a is None or b is None:
             return None
 
-        # Проверяем существующее соединение
-        for link in self.links:
-            if (link.a.id == a_id and link.b.id == b_id) or (link.a.id == b_id and link.b.id == a_id):
-                if not link.is_wifi:
-                    return None
+        # Между одними и теми же узлами можно проложить несколько кабелей
+        # (резервирование, агрегация), если для каждого есть свободные порты —
+        # занятость портов проверяет NetworkPort.can_connect ниже.
 
         if connection_info["type"] == "p2p":
             port_a_id = connection_info["port_a"]
@@ -571,6 +731,7 @@ class Board:
                     break
 
             if not port_a or not port_b:
+                messagebox.showerror("Ошибка", "Выбранный порт не найден на узле")
                 return None
 
             network_port_a = NetworkPort.from_dict(port_a)
@@ -612,6 +773,7 @@ class Board:
                     break
 
             if not ap_port or not client_port:
+                messagebox.showerror("Ошибка", "Выбранный Wi-Fi порт не найден на узле")
                 return None
 
             if ap_port.get("wifi_role") != "ap":
@@ -650,51 +812,11 @@ class Board:
         return link
 
     def remove_link_between_nodes(self, node1_id: str, node2_id: str) -> bool:
-        """Удаляет соединение между двумя узлами."""
+        """Удаляет соединение между двумя узлами (первое найденное)."""
         for link in self.links[:]:
             if (link.a.id == node1_id and link.b.id == node2_id) or \
                     (link.a.id == node2_id and link.b.id == node1_id):
-
-                # Очищаем порты
-                if link.is_wifi:
-                    # Очищаем Wi-Fi порты
-                    if link.wifi_ap_node_id:
-                        ap_node = self.find_node(link.wifi_ap_node_id)
-                        if ap_node:
-                            for port in ap_node.ports:
-                                if port.get("port_id") == link.wifi_ap_port_id:
-                                    port["connected_clients"] = []
-                                    break
-
-                    if link.wifi_client_node_id:
-                        client_node = self.find_node(link.wifi_client_node_id)
-                        if client_node:
-                            for port in client_node.ports:
-                                if port.get("port_id") == link.wifi_client_port_id:
-                                    port["connected_to_ap"] = None
-                                    break
-                else:
-                    # Очищаем точка-точка порты
-                    port_a_id = link.ports_connected.get("a")
-                    port_b_id = link.ports_connected.get("b")
-
-                    if port_a_id:
-                        for port in link.a.ports:
-                            if port.get("port_id") == port_a_id:
-                                port["connected_to"] = None
-                                port["connected_port"] = None
-                                break
-
-                    if port_b_id:
-                        for port in link.b.ports:
-                            if port.get("port_id") == port_b_id:
-                                port["connected_to"] = None
-                                port["connected_port"] = None
-                                break
-
-                self.links.remove(link)
-                return True
-
+                return self.remove_link(link)
         return False
 
     def get_connectivity_matrix(self):

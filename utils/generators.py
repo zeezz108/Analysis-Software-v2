@@ -46,6 +46,9 @@ def generate_test_mac() -> str:
     """
     Генерирует тестовый MAC-адрес в формате с двоеточиями.
 
+    Адрес индивидуальный (unicast) и локально администрируемый — как и
+    положено адресу, придуманному не производителем сетевой карты.
+
     Returns:
         Строка с MAC-адресом вида "aa:bb:cc:dd:ee:ff"
 
@@ -54,7 +57,25 @@ def generate_test_mac() -> str:
         >>> len(mac) == 17  # 6 групп по 2 символа + 5 двоеточий
         True
     """
-    return ":".join([f"{random.randint(0, 255):02x}" for _ in range(6)])
+    return generate_local_unicast_mac()
+
+
+def generate_local_unicast_mac(used=None, upper: bool = False) -> str:
+    """Случайный MAC: индивидуальный (бит группового адреса сброшен)
+    и локально администрируемый (бит U/L установлен).
+
+    Args:
+        used: множество уже занятых MAC (в любом регистре) — их не выдаём
+        upper: верхний регистр букв
+    """
+    taken = {str(m).lower() for m in (used or ())}
+    for _ in range(1000):
+        first = (random.randint(0, 255) & 0xFC) | 0x02
+        octets = [first] + [random.randint(0, 255) for _ in range(5)]
+        mac = ":".join(f"{o:02x}" for o in octets)
+        if mac not in taken:
+            return mac.upper() if upper else mac
+    return mac.upper() if upper else mac
 
 
 def generate_test_mac_dash() -> str:
@@ -64,7 +85,7 @@ def generate_test_mac_dash() -> str:
     Returns:
         Строка с MAC-адресом вида "aa-bb-cc-dd-ee-ff"
     """
-    return "-".join([f"{random.randint(0, 255):02x}" for _ in range(6)])
+    return generate_local_unicast_mac().replace(":", "-")
 
 
 def generate_test_mac_dot() -> str:
@@ -74,11 +95,8 @@ def generate_test_mac_dot() -> str:
     Returns:
         Строка с MAC-адресом вида "aabb.ccdd.eeff"
     """
-    parts = []
-    for i in range(0, 6, 2):
-        part = f"{random.randint(0, 255):02x}{random.randint(0, 255):02x}"
-        parts.append(part)
-    return ".".join(parts)
+    raw = generate_local_unicast_mac().replace(":", "")
+    return ".".join(raw[i:i + 4] for i in range(0, 12, 4))
 
 
 def generate_test_mask() -> str:

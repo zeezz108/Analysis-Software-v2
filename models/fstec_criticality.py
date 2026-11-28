@@ -15,11 +15,22 @@
 - 5.0 ≤ V ≤ 8.0 → Высокий (оранжевый)
 - 2.0 ≤ V < 5.0 → Средний (жёлтый)
 - V < 2.0  → Низкий (зелёный)
+
+Критичность компонента. V считается по КАЖДОЙ уязвимости отдельно — её
+CVSS, её E (запись БДУ именно этой CVE) и её H; у компонента — наибольшее
+из значений, и в результате указано, какая CVE его дала (cve_id, per_cve).
+Раньше V компонента склеивался из максимумов разных CVE: CVSS 9,8 от XSS
+без эксплойта и E, H от use-after-free с CVSS 4,3 давали 6,12 «Высокий»,
+хотя ни одна уязвимость компонента такой критичности не имеет (1,53 и 2,68).
+
+Уровень определяется по точному V; округление — только при показе.
 """
 
 import re
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Tuple
+
+from database.bdu_db import exploit_rank
 
 
 # ============================================================================
@@ -50,14 +61,20 @@ NODE_TYPE_TO_K_CATEGORY: Dict[str, str] = {
     "Internet":             "network_device",
 }
 
-# L — доля уязвимых компонентов, вес l = 0.2
+# L — доля уязвимых компонентов, вес l = 0.2.
+# Границы по таблице 1: «более 70 %» → 1,0; «от 50 до 70 %» → 0,8;
+# «от 10 до 50 %» → 0,6; «менее 10 %» → 0,5. Ровно 70 % — это 0,8,
+# ровно 50 % — 0,8, ровно 10 % — 0,6 (раньше 70 % давало 1,0).
 QUANTITY_RANGES_L: List[Tuple[float, float, float]] = [
-    # (min_percent, max_percent, L)
-    (70.0, 100.0, 1.0),   # >70%
-    (50.0,  70.0, 0.8),   # 50–70%
-    (10.0,  50.0, 0.6),   # 10–50%
-    ( 0.0,  10.0, 0.5),   # <10%
+    # (нижняя граница включительно, верхняя граница, L)
+    (70.0, 100.0, 1.0),   # > 70 % (70 не входит)
+    (50.0,  70.0, 0.8),   # 50 … 70 % включительно
+    (10.0,  50.0, 0.6),   # 10 … 50 % (50 не входит)
+    ( 0.0,  10.0, 0.5),   # < 10 %
 ]
+
+# L, если доля уязвимых компонентов неизвестна: «менее 10 %»
+L_DEFAULT = 0.5
 
 # P — доступность с периметра, вес p = 0.3
 PERIMETER_P: Dict[bool, float] = {
@@ -112,10 +129,16 @@ CONSEQUENCE_NAMES: Dict[str, str] = {
 }
 
 # Значение H, когда последствие определить не удалось — ни по описанию БДУ,
-# ни по классу слабости. В таблице 1 такой строки нет: это медиана
-# двенадцати значений, применяемая, чтобы неизвестное последствие
-# не обнуляло критичность и не завышало её.
-H_UNDETERMINED = 0.30
+# ни по классу слабости. Строки «не определено» в таблице 1 Методики нет,
+# поэтому берётся значение одной из её строк, а не придуманное: строка
+# «Получение конфиденциальной информации» (0,30). Обоснование: это
+# минимальное последствие любой успешной эксплуатации (нарушитель как
+# минимум узнаёт о состоянии системы), и 0,30 — середина таблицы
+# (медиана двенадцати значений), так что неизвестное последствие не
+# обнуляет критичность и не завышает её. Категория при этом остаётся
+# «undetermined», чтобы в интерфейсе было видно: последствие принято.
+H_UNDETERMINED_AS = "obtain_info"
+H_UNDETERMINED = CONSEQUENCES_H[H_UNDETERMINED_AS]
 
 # Порядок убывания веса — для правила «берётся наибольшее из значений»
 # (пункты 15, 16 и 17 Методики)
@@ -123,20 +146,30 @@ CONSEQUENCE_PRIORITY: List[str] = sorted(
     CONSEQUENCES_H, key=lambda k: CONSEQUENCES_H[k], reverse=True)
 
 # CWE-категории, определяющие тип последствий
-# (упрощённый маппинг наиболее распространённых CWE)
+# (упрощённый маппинг наиболее распространённых CWE). Последствие берётся
+# из раздела Common Consequences MITRE — основное для класса слабости.
+# Используется, только если в БДУ нет описания этой уязвимости.
 CWE_TO_CONSEQUENCE: Dict[str, str] = {
-    # Выполнение произвольного кода
+    # Выполнение произвольного кода — дефекты записи в память
     "CWE-119": "code_execution",     # Переполнение буфера
     "CWE-120": "code_execution",     # Классическое переполнение буфера
     "CWE-122": "code_execution",     # Переполнение кучи
     "CWE-787": "code_execution",     # Запись за пределы буфера
     "CWE-416": "code_execution",     # Use After Free
     "CWE-415": "code_execution",     # Double Free
-    "CWE-190": "code_execution",     # Целочисленное переполнение
-    "CWE-125": "code_execution",     # Чтение за пределы буфера
-    "CWE-476": "code_execution",     # NULL Pointer Dereference
     "CWE-134": "code_execution",     # Форматная строка
-    "CWE-362": "code_execution",     # Race Condition
+    # Чтение за пределы буфера — у MITRE «Read Memory»: раскрытие
+    # содержимого памяти, а не выполнение кода (было 0,50)
+    "CWE-125": "obtain_info",
+    # NULL Pointer Dereference и Race Condition — у MITRE прежде всего
+    # «DoS: Crash, Exit, or Restart»; выполнение кода — редкий частный
+    # случай, который NVD записывает отдельным CWE (787, 416)
+    "CWE-476": "dos",
+    "CWE-362": "dos",
+    # Целочисленное переполнение — основное последствие у MITRE «DoS»;
+    # если оно ведёт к переполнению буфера, у CVE стоит ещё CWE-787/119
+    "CWE-190": "dos",
+    "CWE-191": "dos",                # Целочисленное антипереполнение
     # Повышение привилегий
     "CWE-269": "privilege_escalation",  # Неправильное управление привилегиями
     "CWE-250": "privilege_escalation",  # Выполнение с избыточными привилегиями
@@ -321,10 +354,13 @@ class FSTECAssessment:
 
     # Исходные данные
     node_type: str = ""                # Тип узла (Router, Server, ARM и т.д.)
-    cve_id: str = ""                   # CVE с наивысшим CVSS
-    cvss_score: float = 0.0            # Базовая оценка CVSS (I_cvss)
+    cve_id: str = ""                   # CVE, давшая наибольший V компонента
+    cvss_score: float = 0.0            # Базовая оценка CVSS этой CVE (I_cvss)
+    cvss_version: str = ""             # «3.x», «3.x (БДУ)», «4.0», «2.0»
+    cvss_fallback: bool = False        # True — оценка не по CVSS 3.x (п. 13 Методики)
     is_internet_facing: bool = False   # Доступность из Интернета
     cve_count: int = 0                 # Общее количество CVE
+    vulnerable_percent: Optional[float] = None  # Доля уязвимых компонентов, %
 
     # Компоненты I_infr
     k_category: str = "other"          # Категория компонента (ключ COMPONENT_TYPE_K)
@@ -348,10 +384,24 @@ class FSTECAssessment:
     exploit_status: str = ""           # Наличие эксплойта по данным БДУ
 
     # Итог
-    V: float = 0.0                     # Итоговая оценка критичности
+    V: float = 0.0                     # Итоговая оценка критичности (точная)
     level: str = "Низкий"              # Уровень: Критический/Высокий/Средний/Низкий
     color: str = "#38A169"             # Цвет уровня (hex)
     deadline: str = ""                 # Рекомендуемый срок устранения (п. 21)
+
+    # V каждой уязвимости компонента, по убыванию: cve_id, V, cvss,
+    # cvss_version, E, e_category, H, h_category, bdu_id, level
+    per_cve: List[Dict] = field(default_factory=list)
+
+    @property
+    def max_cve_id(self) -> str:
+        """CVE, давшая наибольший V (то же, что cve_id)."""
+        return self.cve_id
+
+    @property
+    def V_display(self) -> str:
+        """V для показа: два знака после запятой, «2,68»."""
+        return f"{self.V:.2f}".replace(".", ",")
 
     def calculate(self) -> "FSTECAssessment":
         """Вычисляет V по формуле ФСТЭК и определяет уровень критичности.
@@ -377,13 +427,9 @@ class FSTECAssessment:
         # V = I_cvss × I_infr × (I_at + I_imp)
         self.V = self.cvss_score * self.I_infr * (self.I_at + self.I_imp)
 
-        # Округляем до 2 знаков
-        self.V = round(self.V, 2)
-        self.I_infr = round(self.I_infr, 4)
-        self.I_at = round(self.I_at, 4)
-        self.I_imp = round(self.I_imp, 4)
-
-        # Определяем уровень, цвет и срок устранения
+        # Уровень — по точному V. Раньше V сначала округлялся до 0,01,
+        # и 4,995 становилось 5,0 «Высокий» вместо «Средний».
+        # Округление — только при показе (V_display)
         self.level = get_criticality_level(self.V)
         self.color = get_criticality_color(self.V)
         self.deadline = get_remediation_deadline(self.V)
@@ -396,6 +442,9 @@ class FSTECAssessment:
             "node_type": self.node_type,
             "cve_id": self.cve_id,
             "cvss_score": self.cvss_score,
+            "cvss_version": self.cvss_version,
+            "cvss_fallback": self.cvss_fallback,
+            "vulnerable_percent": self.vulnerable_percent,
             "is_internet_facing": self.is_internet_facing,
             "cve_count": self.cve_count,
             "k_category": self.k_category,
@@ -415,6 +464,7 @@ class FSTECAssessment:
             "level": self.level,
             "color": self.color,
             "deadline": self.deadline,
+            "per_cve": [dict(p) for p in self.per_cve],
         }
 
     @classmethod
@@ -424,6 +474,9 @@ class FSTECAssessment:
             node_type=data.get("node_type", ""),
             cve_id=data.get("cve_id", ""),
             cvss_score=data.get("cvss_score", 0.0),
+            cvss_version=data.get("cvss_version", ""),
+            cvss_fallback=data.get("cvss_fallback", False),
+            vulnerable_percent=data.get("vulnerable_percent"),
             is_internet_facing=data.get("is_internet_facing", False),
             cve_count=data.get("cve_count", 0),
             k_category=data.get("k_category", "other"),
@@ -443,6 +496,7 @@ class FSTECAssessment:
             level=data.get("level", "Низкий"),
             color=data.get("color", "#38A169"),
             deadline=data.get("deadline", ""),
+            per_cve=list(data.get("per_cve", []) or []),
         )
 
 
@@ -513,28 +567,45 @@ def get_criticality_color(v: float) -> str:
         return "#38A169"   # Низкий — зелёный
 
 
-def _get_best_cvss(cve: Dict) -> float:
-    """Извлекает наилучшую (наивысшую) оценку CVSS из записи CVE.
+def _cvss_of(cve: Dict, record: Optional[Dict] = None) -> Tuple[float, str]:
+    """Базовая оценка CVSS одной уязвимости и её версия.
 
-    Приоритет: cvss_v3 → cvss_v4 → cvss_v2 → base_score.
-
-    Args:
-        cve: Словарь CVE из БД NVD
+    Пункт 13 Методики требует базовую оценку по CVSS 3.1. Порядок:
+    CVSS 3.x из NVD → CVSS 3.x из записи БДУ этой же уязвимости →
+    CVSS 4.0 → CVSS 2.0. Всё, что не 3.x, помечается в результате
+    (cvss_fallback): раньше CVSS 2 подставлялся молча.
 
     Returns:
-        Числовая оценка CVSS (0.0 если данных нет)
+        (оценка, версия: «3.x», «3.x (БДУ)», «4.0», «2.0» или "")
     """
-    # Пробуем все известные ключи из cve_db.py
-    for key in ("cvss_v3", "cvss_v4", "cvss_v2", "base_score", "cvss_v3_score"):
-        val = cve.get(key)
-        if val is not None:
-            try:
-                score = float(val)
-                if score > 0:
-                    return score
-            except (ValueError, TypeError):
-                continue
-    return 0.0
+    def _num(value) -> float:
+        try:
+            score = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        return score if score > 0 else 0.0
+
+    for key in ("cvss_v3", "cvss_v3_score"):
+        score = _num(cve.get(key))
+        if score:
+            return score, "3.x"
+    if record:
+        score = _num(record.get("cvss_v3_score"))
+        if score:
+            return score, "3.x (БДУ)"
+    score = _num(cve.get("cvss_v4"))
+    if score:
+        return score, "4.0"
+    for key in ("cvss_v2", "base_score"):
+        score = _num(cve.get(key))
+        if score:
+            return score, "2.0"
+    return 0.0, ""
+
+
+def _get_best_cvss(cve: Dict) -> float:
+    """Наилучшая доступная оценка CVSS записи (см. _cvss_of)."""
+    return _cvss_of(cve)[0]
 
 
 def _determine_K(node_type: str) -> Tuple[str, float]:
@@ -551,124 +622,103 @@ def _determine_K(node_type: str) -> Tuple[str, float]:
     return category, K
 
 
-def _determine_E(cve_list: List[Dict],
-                 bdu_records: Optional[Dict[str, Dict]] = None) -> Tuple[str, float]:
-    """Определяет показатель эксплуатируемости E (таблица 1 Методики).
+def _determine_L(vulnerable_percent: Optional[float]) -> float:
+    """Показатель L по доле уязвимых компонентов (таблица 1 Методики).
 
-    Источник — поле наличия эксплойта из БДУ ФСТЭК, которое использует те же
-    формулировки, что и примеры Методики:
+    «более 70 %» → 1,0; «от 50 до 70 %» → 0,8; «от 10 до 50 %» → 0,6;
+    «менее 10 %» → 0,5. Доля неизвестна — L_DEFAULT (0,5).
+    """
+    if vulnerable_percent is None:
+        return L_DEFAULT
+    try:
+        share = max(0.0, min(100.0, float(vulnerable_percent)))
+    except (TypeError, ValueError):
+        return L_DEFAULT
+    if share > 70.0:
+        return 1.0
+    if share >= 50.0:
+        return 0.8
+    if share >= 10.0:
+        return 0.6
+    return 0.5
 
-        «Существует в открытом доступе» → E = 0,3
-        «Существует»                    → E = 0,3
-        «Данные уточняются»             → E = 0,1
 
-    Пункт 16 Методики: если показатель может принимать несколько значений,
-    итоговой оценке присваивается наибольшее из них — поэтому по всем CVE
-    компонента берётся максимум.
+def _record_for(cve: Dict, bdu_records: Optional[Dict[str, Dict]]) -> Optional[Dict]:
+    """Запись БДУ именно этой уязвимости (по CVE, для отечественных — по BDU)."""
+    if not bdu_records:
+        return None
+    return (bdu_records.get(cve.get("cve_id", ""))
+            or bdu_records.get(cve.get("bdu_id", "")))
 
-    Раньше E угадывался по CVSS («если ≥ 7,0, эксплойт наверное есть»).
-    Сверка с БДУ на 55 752 сопоставленных CVE показала, что такая догадка
-    ошибается в 47,6 % случаев, причём в обе стороны.
+
+def _E_of(record: Optional[Dict]) -> Tuple[str, float]:
+    """Показатель E одной уязвимости по её записи БДУ (таблица 1 Методики).
+
+        «Существует в открытом доступе», «Существует» → E = 0,3
+        «Данные уточняются», нет записи в БДУ         → E = 0,1
 
     Значение E = 0,6 («эксплуатируется в реальных атаках») из текущего
     среза БДУ получить нельзя: соответствующее поле не попало в импорт.
-    До его появления оценка консервативна — это занижение, а не завышение.
-
-    Args:
-        cve_list: Список словарей CVE
-        bdu_records: Записи БДУ по идентификатору CVE (BDUDatabase.get_many_by_cve).
-            Если не переданы, используется запасная оценка по CVSS.
-
-    Returns:
-        Кортеж (категория, значение E)
     """
-    if not cve_list:
-        return "no_exploit", EXPLOITATION_E["no_exploit"]
-
-    if bdu_records:
-        for cve in cve_list:
-            record = bdu_records.get(cve.get("cve_id", ""))
-            if not record:
-                continue
-            status = (record.get("exploit_status") or "").lower()
-            if "существует" in status:
-                # Максимум из доступных значений достигнут — дальше не ищем
-                return "exploit_exists", EXPLOITATION_E["exploit_exists"]
-        # Записи БДУ есть, но ни в одной эксплойт не заявлен
-        if any(cve.get("cve_id", "") in bdu_records for cve in cve_list):
-            return "no_exploit", EXPLOITATION_E["no_exploit"]
-
-    # Запасной путь: для уязвимости нет записи в БДУ. Высокая базовая оценка
-    # косвенно указывает на вероятное наличие средств эксплуатации.
-    max_cvss = max(_get_best_cvss(cve) for cve in cve_list)
-    if max_cvss >= 7.0:
+    if record and exploit_rank(record.get("exploit_status", "")) > 0:
         return "exploit_exists", EXPLOITATION_E["exploit_exists"]
     return "no_exploit", EXPLOITATION_E["no_exploit"]
 
 
-def _determine_H(cve_list: List[Dict],
-                 bdu_records: Optional[Dict[str, Dict]] = None) -> Tuple[str, float]:
-    """Определяет показатель последствий H (таблица 1 Методики).
+def _H_of(cve: Dict, record: Optional[Dict]) -> Tuple[str, float]:
+    """Показатель H одной уязвимости (таблица 1 Методики).
 
-    Два источника, в порядке убывания надёжности:
+    1. Русское описание из БДУ: оно прямо называет последствие.
+    2. Класс слабости CWE (основное последствие по MITRE).
+    3. Не определено — H_UNDETERMINED (строка «Получение
+       конфиденциальной информации», см. обоснование у константы).
 
-    1. Русское описание из БДУ ФСТЭК. Оно прямо называет последствие:
-       «позволить нарушителю выполнить произвольный код», «повысить свои
-       привилегии», «вызвать отказ в обслуживании». Распознаётся в 86,7 %
-       описаний БДУ.
-    2. Класс слабости CWE. Менее точен: один и тот же CWE приводит
-       к разным последствиям в зависимости от того, где он находится.
-
-    Пункт 17 Методики: если показатель принимает несколько значений,
-    итоговой оценке присваивается наибольшее — поэтому среди всех
-    найденных последствий выбирается самое тяжёлое.
-
-    Args:
-        cve_list: Список словарей CVE (с полем cwe_id)
-        bdu_records: Записи БДУ по идентификатору CVE
-
-    Returns:
-        Кортеж (категория, значение H). Категория «undetermined» означает,
-        что последствие определить не удалось.
+    Если последствий несколько, берётся наибольшее (п. 17 Методики).
     """
-    if not cve_list:
-        return "", 0.0
+    if record:
+        consequence = consequence_from_description(record.get("description", ""))
+        if consequence:
+            return consequence, CONSEQUENCES_H[consequence]
 
-    found: set = set()
-
-    for cve in cve_list:
-        cve_id = cve.get("cve_id", "")
-
-        # --- Источник 1: описание из БДУ ---
-        if bdu_records:
-            record = bdu_records.get(cve_id)
-            if record:
-                consequence = consequence_from_description(record.get("description", ""))
-                if consequence:
-                    found.add(consequence)
-                    continue  # Описание надёжнее CWE — к нему не обращаемся
-
-        # --- Источник 2: класс слабости CWE ---
-        cwe_raw = cve.get("cwe_id", "")
-        if not cwe_raw:
+    found = set()
+    cwe_raw = str(cve.get("cwe_id", "") or "")
+    # cwe_id может содержать несколько через запятую: «CWE-79, CWE-89»
+    for cwe_part in cwe_raw.replace(" ", "").split(","):
+        if not cwe_part:
             continue
-        # cwe_id может содержать несколько через запятую: «CWE-79, CWE-89»
-        for cwe_part in cwe_raw.replace(" ", "").split(","):
-            cwe_part = cwe_part.strip()
-            if not cwe_part:
-                continue
-            if not cwe_part.startswith("CWE-"):
-                cwe_part = f"CWE-{cwe_part}"  # Нормализуем «119» → «CWE-119»
-            consequence = CWE_TO_CONSEQUENCE.get(cwe_part)
-            if consequence:
-                found.add(consequence)
-
-    # Правило наибольшего значения (п. 17 Методики)
+        if not cwe_part.startswith("CWE-"):
+            cwe_part = f"CWE-{cwe_part}"  # Нормализуем «119» → «CWE-119»
+        consequence = CWE_TO_CONSEQUENCE.get(cwe_part)
+        if consequence:
+            found.add(consequence)
     for consequence in CONSEQUENCE_PRIORITY:
         if consequence in found:
             return consequence, CONSEQUENCES_H[consequence]
-
     return "undetermined", H_UNDETERMINED
+
+
+def _determine_E(cve_list: List[Dict],
+                 bdu_records: Optional[Dict[str, Dict]] = None) -> Tuple[str, float]:
+    """Наибольший E среди уязвимостей (п. 16 Методики) — для совместимости.
+
+    Расчёт V компонента берёт E каждой уязвимости отдельно (assess_component).
+    Раньше при отсутствии записи в БДУ E угадывался по CVSS («≥ 7,0 —
+    эксплойт, наверное, есть»), а по Методике это «нет сведений», E = 0,1.
+    """
+    if not cve_list:
+        return "no_exploit", EXPLOITATION_E["no_exploit"]
+    best = max((_E_of(_record_for(c, bdu_records)) for c in cve_list),
+               key=lambda item: item[1])
+    return best
+
+
+def _determine_H(cve_list: List[Dict],
+                 bdu_records: Optional[Dict[str, Dict]] = None) -> Tuple[str, float]:
+    """Наибольший H среди уязвимостей (п. 17 Методики) — для совместимости."""
+    if not cve_list:
+        return "", 0.0
+    return max((_H_of(c, _record_for(c, bdu_records)) for c in cve_list),
+               key=lambda item: item[1])
 
 
 # ============================================================================
@@ -682,16 +732,17 @@ def assess_component(
     vulnerable_percent: Optional[float] = None,
     bdu_records: Optional[Dict[str, Dict]] = None,
 ) -> FSTECAssessment:
-    """Выполняет оценку критичности уязвимостей узла по методике ФСТЭК.
+    """Выполняет оценку критичности уязвимостей компонента по методике ФСТЭК.
 
-    Алгоритм:
-    1. Находит CVE с наивысшим CVSS (I_cvss)
-    2. Определяет K по типу узла
-    3. Устанавливает L (по умолчанию <10% → L=0.5)
-    4. Устанавливает P по доступности из Интернета
-    5. Определяет E (эксплуатируемость) по данным CVE
-    6. Определяет H (последствия) по CWE-классам из CVE
-    7. Вычисляет V = I_cvss × I_infr × (I_at + I_imp)
+    Алгоритм (решение автора: строго по Методике от 30.06.2025):
+    1. Инфраструктурный показатель I_infr = 0,5·K + 0,2·L + 0,3·P общий
+       для всех уязвимостей компонента: K — по типу узла, L — по доле
+       уязвимых компонентов, P — по доступности из Интернета.
+    2. Для КАЖДОЙ уязвимости отдельно: её CVSS (I_cvss), её E — по её
+       записи БДУ (нет записи — 0,1), её H — по описанию БДУ или CWE;
+       V_i = I_cvss · I_infr · (E + H).
+    3. V компонента — наибольший из V_i; поля cve_id, cvss_score, E, H,
+       bdu_id берутся у той уязвимости, которая его дала. Все V_i — в per_cve.
 
     Args:
         node_type: Тип узла ("Router", "Server", "ARM", "Switch" и т.д.)
@@ -701,7 +752,10 @@ def assess_component(
             - cwe_id (str, может содержать несколько через запятую)
         is_internet_facing: True если узел доступен из Интернета
         vulnerable_percent: Доля уязвимых компонентов (0–100).
-            Если None — используется значение по умолчанию (<10%).
+            Если None — используется значение по умолчанию (<10 %, L = 0,5).
+        bdu_records: Записи БДУ по идентификатору CVE
+            (BDUDatabase.get_many_by_cve); для отечественных изделий без CVE —
+            по идентификатору БДУ
 
     Returns:
         FSTECAssessment с заполненными параметрами и вычисленным V
@@ -710,48 +764,56 @@ def assess_component(
     assessment.node_type = node_type
     assessment.is_internet_facing = is_internet_facing
     assessment.cve_count = len(cve_list)
+    assessment.vulnerable_percent = vulnerable_percent
 
-    # --- I_cvss: находим CVE с максимальным CVSS ---
-    if cve_list:
-        best_cve = max(cve_list, key=lambda c: _get_best_cvss(c))
-        assessment.cvss_score = _get_best_cvss(best_cve)
-        assessment.cve_id = best_cve.get("cve_id", "")
+    # --- I_infr: общий для всех уязвимостей компонента ---
+    assessment.k_category, assessment.K = _determine_K(node_type)
+    assessment.L = _determine_L(vulnerable_percent)
+    assessment.P = PERIMETER_P[bool(is_internet_facing)]
+    i_infr = (WEIGHT_K * assessment.K + WEIGHT_L * assessment.L
+              + WEIGHT_P * assessment.P)
+
+    # --- V по каждой уязвимости отдельно ---
+    per_cve: List[Dict] = []
+    for cve in cve_list:
+        record = _record_for(cve, bdu_records)
+        cvss, version = _cvss_of(cve, record)
+        e_category, E = _E_of(record)
+        h_category, H = _H_of(cve, record)
+        V = cvss * i_infr * (WEIGHT_E * E + WEIGHT_H * H)
+        per_cve.append({
+            "cve_id": cve.get("cve_id", "") or "",
+            "V": V,
+            "cvss": cvss,
+            "cvss_version": version,
+            "E": E, "e_category": e_category,
+            "H": H, "h_category": h_category,
+            "bdu_id": (record or {}).get("bdu_id", "") or cve.get("bdu_id", "") or "",
+            "exploit_status": (record or {}).get("exploit_status", "") or "",
+            "level": get_criticality_level(V),
+        })
+    # По убыванию V; при равенстве — по CVSS
+    per_cve.sort(key=lambda p: (p["V"], p["cvss"]), reverse=True)
+    assessment.per_cve = per_cve
+
+    if per_cve:
+        best = per_cve[0]
+        assessment.cve_id = best["cve_id"]
+        assessment.cvss_score = best["cvss"]
+        assessment.cvss_version = best["cvss_version"]
+        assessment.cvss_fallback = bool(best["cvss_version"]) and \
+            not best["cvss_version"].startswith("3")
+        assessment.e_category, assessment.E = best["e_category"], best["E"]
+        assessment.h_category, assessment.H = best["h_category"], best["H"]
+        assessment.bdu_id = best["bdu_id"]
+        assessment.exploit_status = best["exploit_status"]
     else:
         assessment.cvss_score = 0.0
         assessment.cve_id = ""
+        assessment.e_category, assessment.E = "no_exploit", EXPLOITATION_E["no_exploit"]
+        assessment.h_category, assessment.H = "", 0.0
 
-    # --- K: тип компонента ---
-    assessment.k_category, assessment.K = _determine_K(node_type)
-
-    # --- L: доля уязвимых компонентов ---
-    if vulnerable_percent is not None:
-        # Определяем L по диапазону
-        assessment.L = 0.5  # Значение по умолчанию
-        for min_pct, max_pct, l_value in QUANTITY_RANGES_L:
-            if min_pct <= vulnerable_percent <= max_pct:
-                assessment.L = l_value
-                break
-    else:
-        # По умолчанию — <10%
-        assessment.L = 0.5
-
-    # --- P: доступность с периметра ---
-    assessment.P = PERIMETER_P[is_internet_facing]
-
-    # --- E: эксплуатируемость (по данным БДУ ФСТЭК) ---
-    assessment.e_category, assessment.E = _determine_E(cve_list, bdu_records)
-
-    # --- H: последствия (по описанию БДУ, при неудаче — по CWE) ---
-    assessment.h_category, assessment.H = _determine_H(cve_list, bdu_records)
-
-    # --- Идентификатор БДУ для отображения рядом с CVE ---
-    if bdu_records:
-        record = bdu_records.get(assessment.cve_id)
-        if record:
-            assessment.bdu_id = record.get("bdu_id", "")
-            assessment.exploit_status = record.get("exploit_status", "")
-
-    # --- Вычисление V ---
+    # --- Вычисление V для выбранной уязвимости (то же, что max V_i) ---
     assessment.calculate()
 
     return assessment

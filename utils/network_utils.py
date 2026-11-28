@@ -35,36 +35,78 @@ def cidr_to_decimal_mask(cidr: int) -> str:
     return f"{(mask_int >> 24) & 0xFF}.{(mask_int >> 16) & 0xFF}.{(mask_int >> 8) & 0xFF}.{mask_int & 0xFF}"
 
 
-def decimal_mask_to_cidr(mask: str) -> int:
+def decimal_mask_to_cidr(mask: str) -> Optional[int]:
     """
     Преобразует десятичную маску в CIDR формат.
+
+    Маска должна быть непрерывной (единицы слева, нули справа).
+    Некорректная маска — «255.0.255.0», «255.255.255.256», «abc» —
+    даёт None, а не /0: иначе опечатка в маске превращала правило
+    экрана или маршрут в «любой адрес».
 
     Args:
         mask: Десятичная маска (например, "255.255.255.0")
 
     Returns:
-        CIDR маска (0-32)
+        CIDR маска (0-32) или None, если маска некорректна
 
     Examples:
         >>> decimal_mask_to_cidr("255.255.255.0")
         24
         >>> decimal_mask_to_cidr("255.255.0.0")
         16
+        >>> decimal_mask_to_cidr("255.0.255.0") is None
+        True
     """
-    try:
-        parts = mask.split('.')
-        if len(parts) != 4:
-            return 0
+    from utils.validators import validate_ip, mask_to_prefix
+    if not isinstance(mask, str):
+        return None
+    mask = mask.strip()
+    if not validate_ip(mask):
+        return None
+    return mask_to_prefix(mask)
 
-        mask_int = 0
-        for part in parts:
-            mask_int = (mask_int << 8) | int(part)
 
-        # Подсчитываем количество единичных битов
-        cidr = bin(mask_int).count('1')
-        return cidr
-    except (ValueError, AttributeError):
-        return 0
+def mask_prefix(mask) -> Optional[int]:
+    """Длина префикса для маски в любой записи: «24» или «255.255.255.0».
+
+    Пробелы по краям допускаются (значения из старых файлов), всё прочее —
+    строго: знак, нелатинские цифры, разрывы в маске дают None.
+    """
+    from utils.validators import mask_to_prefix
+    if mask is None:
+        return None
+    return mask_to_prefix(str(mask).strip())
+
+
+def parse_ipv4(ip) -> Optional[ipaddress.IPv4Address]:
+    """Разбирает IPv4-адрес строго (см. validate_ip); пробелы по краям допускаются."""
+    from utils.validators import validate_ip
+    if ip is None:
+        return None
+    text = str(ip).strip()
+    if not validate_ip(text):
+        return None
+    return ipaddress.IPv4Address(text)
+
+
+def parse_ipv4_network(network_ip, mask=None) -> Optional[ipaddress.IPv4Network]:
+    """Разбирает сеть: «192.168.1.0/24», «10.0.0.0/255.0.0.0» или пару (адрес, маска).
+
+    Биты хоста обнуляются. Некорректная запись даёт None.
+    """
+    if network_ip is None:
+        return None
+    text = str(network_ip).strip()
+    if mask is None:
+        if text.count('/') != 1:
+            return None
+        text, mask = text.split('/')
+    addr = parse_ipv4(text)
+    prefix = mask_prefix(mask)
+    if addr is None or prefix is None:
+        return None
+    return ipaddress.IPv4Network(f"{addr}/{prefix}", strict=False)
 
 
 def calculate_network(ip: str, mask: str) -> str:
@@ -72,6 +114,7 @@ def calculate_network(ip: str, mask: str) -> str:
     Рассчитывает адрес сети по IP и маске.
 
     Поддерживает маску как в CIDR формате (число), так и в десятичном формате.
+    Для некорректного адреса или маски возвращает "0.0.0.0".
 
     Args:
         ip: IP-адрес (например, "192.168.1.100")
@@ -86,36 +129,10 @@ def calculate_network(ip: str, mask: str) -> str:
         >>> calculate_network("10.0.0.50", "255.255.0.0")
         '10.0.0.0'
     """
-    if not ip or not mask:
+    network = parse_ipv4_network(ip, mask) if ip and mask is not None and str(mask) != "" else None
+    if network is None:
         return "0.0.0.0"
-
-    try:
-        # Если маска в формате CIDR (число)
-        if mask.isdigit():
-            cidr = int(mask)
-            network = ipaddress.IPv4Network(f"{ip}/{cidr}", strict=False)
-            return str(network.network_address)
-
-        # Если маска в десятичном формате
-        else:
-            cidr = decimal_mask_to_cidr(mask)
-            network = ipaddress.IPv4Network(f"{ip}/{cidr}", strict=False)
-            return str(network.network_address)
-
-    except (ValueError, ipaddress.AddressValueError, ipaddress.NetmaskValueError):
-        # Упрощённый расчёт для распространённых случаев (на случай ошибок)
-        try:
-            if mask.isdigit():
-                mask_int = int(mask)
-                if mask_int == 24:
-                    return ".".join(ip.split('.')[:3]) + ".0"
-                elif mask_int == 16:
-                    return ".".join(ip.split('.')[:2]) + ".0.0"
-                elif mask_int == 8:
-                    return ip.split('.')[0] + ".0.0.0"
-        except (ValueError, TypeError, AttributeError):
-            pass
-        return "0.0.0.0"
+    return str(network.network_address)
 
 
 def calculate_broadcast(ip: str, mask: str) -> str:
@@ -133,23 +150,17 @@ def calculate_broadcast(ip: str, mask: str) -> str:
         >>> calculate_broadcast("192.168.1.100", "24")
         '192.168.1.255'
     """
-    if not ip or not mask:
+    network = parse_ipv4_network(ip, mask) if ip and mask else None
+    if network is None:
         return "255.255.255.255"
-
-    try:
-        if mask.isdigit():
-            network = ipaddress.IPv4Network(f"{ip}/{mask}", strict=False)
-        else:
-            cidr = decimal_mask_to_cidr(mask)
-            network = ipaddress.IPv4Network(f"{ip}/{cidr}", strict=False)
-        return str(network.broadcast_address)
-    except (ValueError, TypeError, ipaddress.AddressValueError, ipaddress.NetmaskValueError):
-        return "255.255.255.255"
+    return str(network.broadcast_address)
 
 
 def calculate_host_range(ip: str, mask: str) -> Tuple[str, str]:
     """
     Рассчитывает диапазон доступных хостов в сети.
+
+    Для /31 (RFC 3021) оба адреса рабочие, для /32 — единственный адрес.
 
     Args:
         ip: IP-адрес
@@ -162,27 +173,22 @@ def calculate_host_range(ip: str, mask: str) -> Tuple[str, str]:
         >>> calculate_host_range("192.168.1.100", "24")
         ('192.168.1.1', '192.168.1.254')
     """
-    if not ip or not mask:
+    network = parse_ipv4_network(ip, mask) if ip and mask else None
+    if network is None:
         return ("0.0.0.0", "0.0.0.0")
-
-    try:
-        if mask.isdigit():
-            network = ipaddress.IPv4Network(f"{ip}/{mask}", strict=False)
-        else:
-            cidr = decimal_mask_to_cidr(mask)
-            network = ipaddress.IPv4Network(f"{ip}/{cidr}", strict=False)
-
-        hosts = list(network.hosts())
-        if hosts:
-            return (str(hosts[0]), str(hosts[-1]))
+    if network.prefixlen >= 31:
         return (str(network.network_address), str(network.broadcast_address))
-    except (ValueError, TypeError, ipaddress.AddressValueError, ipaddress.NetmaskValueError):
-        return ("0.0.0.0", "0.0.0.0")
+    first = network.network_address + 1
+    last = network.broadcast_address - 1
+    return (str(first), str(last))
 
 
 def is_ip_in_network(ip: str, network_ip: str, mask: str) -> bool:
     """
     Проверяет, принадлежит ли IP-адрес указанной сети.
+
+    Некорректная маска («abc», «255.0.255.0») — не «любая сеть»,
+    а отсутствие совпадения.
 
     Args:
         ip: Проверяемый IP-адрес
@@ -198,46 +204,47 @@ def is_ip_in_network(ip: str, network_ip: str, mask: str) -> bool:
         >>> is_ip_in_network("192.168.2.100", "192.168.1.0", "24")
         False
     """
-    if not all([ip, network_ip, mask]):
+    if not all([ip, network_ip]) or mask is None or str(mask) == "":
         return False
 
-    try:
-        if mask.isdigit():
-            network = ipaddress.IPv4Network(f"{network_ip}/{mask}", strict=False)
-        else:
-            cidr = decimal_mask_to_cidr(mask)
-            network = ipaddress.IPv4Network(f"{network_ip}/{cidr}", strict=False)
-
-        return ipaddress.IPv4Address(ip) in network
-    except (ValueError, TypeError, ipaddress.AddressValueError, ipaddress.NetmaskValueError):
+    addr = parse_ipv4(ip)
+    network = parse_ipv4_network(network_ip, mask)
+    if addr is None or network is None:
         return False
+    return addr in network
 
 
 def get_network_size(mask: str) -> int:
     """
     Возвращает количество доступных хостов в сети.
 
+    /31 — канал «точка-точка» (RFC 3021): оба адреса рабочие, хостов 2.
+    /32 — один адрес.
+
     Args:
         mask: Маска ("24" или "255.255.255.0")
 
     Returns:
-        Количество хостов
+        Количество хостов (0 для некорректной маски)
 
     Examples:
         >>> get_network_size("24")
         254
         >>> get_network_size("30")
         2
+        >>> get_network_size("31")
+        2
+        >>> get_network_size("32")
+        1
     """
-    try:
-        if mask.isdigit():
-            cidr = int(mask)
-        else:
-            cidr = decimal_mask_to_cidr(mask)
-
-        return 2 ** (32 - cidr) - 2
-    except (ValueError, TypeError):
+    cidr = mask_prefix(mask)
+    if cidr is None:
         return 0
+    if cidr == 32:
+        return 1
+    if cidr == 31:
+        return 2
+    return 2 ** (32 - cidr) - 2
 
 
 def is_valid_network_pair(ip1: str, mask1: str, ip2: str, mask2: str) -> bool:
@@ -260,6 +267,45 @@ def is_valid_network_pair(ip1: str, mask1: str, ip2: str, mask2: str) -> bool:
     network2 = calculate_network(ip2, mask2)
 
     return network1 == network2
+
+
+def find_free_ip(ip, mask, used, keep_if_free: bool = False) -> Optional[str]:
+    """Свободный адрес хоста в подсети ip/mask.
+
+    Поиск идёт по кругу, начиная со следующего за ip адреса; адреса сети
+    и широковещательный пропускаются (кроме /31 и /32).
+
+    Args:
+        ip: исходный адрес
+        mask: маска ("24" или "255.255.255.0")
+        used: множество занятых адресов (строки)
+        keep_if_free: вернуть сам ip, если он свободен
+
+    Returns:
+        Свободный адрес или None, если подсеть заполнена или данные неверны.
+    """
+    network = parse_ipv4_network(ip, mask) if ip and mask else None
+    addr = parse_ipv4(ip)
+    if network is None or addr is None:
+        return None
+    taken = {str(u).strip() for u in used}
+    if keep_if_free and str(addr) not in taken:
+        return str(addr)
+    if network.prefixlen >= 31:
+        candidates = [network.network_address + i for i in range(network.num_addresses)]
+    else:
+        candidates = [network.network_address + i for i in range(1, network.num_addresses - 1)]
+    if not candidates:
+        return None
+    try:
+        start = candidates.index(addr) + 1
+    except ValueError:
+        start = 0
+    for k in range(len(candidates)):
+        cand = candidates[(start + k) % len(candidates)]
+        if str(cand) not in taken and cand != addr:
+            return str(cand)
+    return None
 
 
 def get_next_ip(ip: str, increment: int = 1) -> Optional[str]:

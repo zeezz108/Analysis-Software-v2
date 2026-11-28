@@ -201,6 +201,48 @@ class FirewallRule:
 
         return " ".join(parts)
 
+    # ----- Какой трафик описывает правило -----
+
+    def is_whole_traffic(self) -> bool:
+        """Правило касается всего трафика: любой протокол, порты не заданы.
+
+        Только такое правило может полностью запретить связь между узлами.
+        Правило «TCP/22» или «ICMP» ограничивает часть трафика — остальное
+        проходит дальше по списку правил.
+        """
+        proto = (self.protocol or "any").strip().lower()
+        return proto in ("any", "") and not (self.source_ports or "").strip() \
+            and not (self.destination_ports or "").strip()
+
+    def describe_traffic(self) -> str:
+        """Короткое описание трафика правила: «TCP, порт 22», «ICMP», «любой»."""
+        proto = (self.protocol or "any").strip().lower()
+        parts = []
+        if proto not in ("any", ""):
+            parts.append(PROTOCOL_DISPLAY.get(proto, proto.upper()))
+        dst_ports = (self.destination_ports or "").strip()
+        src_ports = (self.source_ports or "").strip()
+        if dst_ports:
+            parts.append(f"порт {dst_ports}")
+        if src_ports:
+            parts.append(f"порт источника {src_ports}")
+        return ", ".join(parts) if parts else "любой трафик"
+
+    def matches_flow(self, protocol: str, port: Optional[int]) -> bool:
+        """Совпадает ли правило с конкретным потоком (протокол, порт назначения).
+
+        Порты источника у потока неизвестны (их выбирает клиент) — ограничение
+        по ним считается выполненным.
+        """
+        proto = (self.protocol or "any").strip().lower()
+        if proto not in ("any", "") and proto != (protocol or "").lower():
+            return False
+        dst_ports = (self.destination_ports or "").strip()
+        if dst_ports:
+            if port is None or not port_in_list(port, dst_ports):
+                return False
+        return True
+
     def __str__(self) -> str:
         """Строковое представление правила."""
         return self.get_display_name()
@@ -242,6 +284,9 @@ class FirewallManager:
         }
         self.firewall_enabled: bool = True
         self.notification_enabled: bool = True
+        # Что делать с трафиком, к которому не подошло ни одно правило.
+        # По умолчанию «разрешать» — так вели себя все прежние схемы.
+        self.default_policy: str = DEFAULT_POLICY_ALLOW
 
     def add_rule(self, rule: FirewallRule) -> FirewallRule:
         """
@@ -451,7 +496,8 @@ class FirewallManager:
             "rules": [rule.to_dict() for rule in self.rules],
             "profiles": self.profiles.copy(),
             "firewall_enabled": self.firewall_enabled,
-            "notification_enabled": self.notification_enabled
+            "notification_enabled": self.notification_enabled,
+            "default_policy": self.default_policy,
         }
 
     @classmethod
@@ -470,6 +516,7 @@ class FirewallManager:
         manager.profiles = data.get("profiles", {"domain": True, "private": True, "public": True})
         manager.firewall_enabled = data.get("firewall_enabled", True)
         manager.notification_enabled = data.get("notification_enabled", True)
+        manager.default_policy = normalize_policy(data.get("default_policy"))
         return manager
 
 
@@ -490,6 +537,49 @@ PROFILE_DOMAIN = "domain"
 PROFILE_PRIVATE = "private"
 PROFILE_PUBLIC = "public"
 PROFILES = [PROFILE_DOMAIN, PROFILE_PRIVATE, PROFILE_PUBLIC]
+
+# Политика по умолчанию (для трафика, не совпавшего ни с одним правилом)
+DEFAULT_POLICY_ALLOW = "allow"
+DEFAULT_POLICY_BLOCK = "block"
+DEFAULT_POLICIES = [DEFAULT_POLICY_ALLOW, DEFAULT_POLICY_BLOCK]
+DEFAULT_POLICY_DISPLAY = {
+    DEFAULT_POLICY_ALLOW: "Разрешать",
+    DEFAULT_POLICY_BLOCK: "Запрещать",
+}
+
+
+def normalize_policy(value) -> str:
+    """Приводит значение политики к "allow"/"block"; неизвестное — "allow"."""
+    text = str(value or "").strip().lower()
+    if text in ("block", "deny", "drop", "запрещать"):
+        return DEFAULT_POLICY_BLOCK
+    return DEFAULT_POLICY_ALLOW
+
+
+def get_default_policy(firewall_data: Optional[Dict[str, Any]]) -> str:
+    """Политика по умолчанию из properties["firewall"] узла."""
+    if not isinstance(firewall_data, dict):
+        return DEFAULT_POLICY_ALLOW
+    return normalize_policy(firewall_data.get("default_policy"))
+
+
+def port_in_list(port: int, spec: str) -> bool:
+    """Входит ли порт в список вида «80,443,1000-2000»."""
+    for part in (spec or "").split(','):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            if '-' in part:
+                lo, hi = part.split('-', 1)
+                if int(lo) <= port <= int(hi):
+                    return True
+            elif int(part) == port:
+                return True
+        except ValueError:
+            continue
+    return False
+
 
 # Отображения для UI
 ACTION_DISPLAY = {

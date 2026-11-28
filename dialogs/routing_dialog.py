@@ -24,11 +24,11 @@ import customtkinter as ctk
 from typing import List, Optional, Dict, Any
 
 from models.node import Node
-from models.route import Route
+from models.route import Route, connected_routes_for_ports
 from utils.generators import uid
-from utils.network_utils import calculate_network, decimal_mask_to_cidr
+from utils.network_utils import calculate_network
 from utils.theme import center_window
-from utils.validators import validate_ip
+from utils.validators import validate_ip, mask_to_prefix
 
 
 # ===========================================================================
@@ -295,23 +295,21 @@ class RouteEditDialog:
             messagebox.showerror("Ошибка", "Укажите сеть назначения (IP).")
             return
         if not validate_ip(dest):
-            messagebox.showerror("Ошибка", f"Некорректный IP сети назначения: {dest}")
+            messagebox.showerror("Ошибка", f"Некорректный IP сети назначения: {dest}\n"
+                                           "Четыре числа 0–255 через точку, без ведущих нулей.")
             return
         if not validate_ip(gw):
-            messagebox.showerror("Ошибка", f"Некорректный IP шлюза: {gw}")
+            messagebox.showerror("Ошибка", f"Некорректный IP шлюза: {gw}\n"
+                                           "Четыре числа 0–255 через точку, без ведущих нулей.")
             return
 
-        # Маска → CIDR
-        if mask.isdigit():
-            cidr = int(mask)
-            if not (0 <= cidr <= 32):
-                messagebox.showerror("Ошибка", "CIDR маски должен быть в диапазоне 0..32.")
-                return
-        else:
-            cidr = decimal_mask_to_cidr(mask)
-            if cidr == 0 and mask != "0.0.0.0":
-                messagebox.showerror("Ошибка", f"Некорректная маска: {mask}")
-                return
+        # Маска → CIDR. Десятичная маска должна быть непрерывной: 255.0.255.0 — ошибка
+        cidr = mask_to_prefix(mask)
+        if cidr is None:
+            messagebox.showerror("Ошибка", f"Некорректная маска: {mask}\n"
+                                           "Укажите число 0–32 или маску вида 255.255.255.0 "
+                                           "(единицы слева, без разрывов).")
+            return
 
         # Нормализация destination
         normalized_dest = calculate_network(dest, str(cidr))
@@ -333,6 +331,9 @@ class RouteEditDialog:
             )
             return
 
+        if gw != "0.0.0.0" and not self._check_gateway(gw):
+            return
+
         if self.route:
             self.route.destination = normalized_dest
             self.route.netmask = str(cidr)
@@ -351,6 +352,36 @@ class RouteEditDialog:
             )
 
         self.dialog.destroy()
+
+    def _check_gateway(self, gw: str) -> bool:
+        """Шлюз — сосед узла: не свой адрес и в одной из подключённых подсетей.
+
+        Свой адрес — ошибка. Шлюз вне подключённых сетей — предупреждение:
+        такой маршрут не будет работать (узел не знает, как дойти до шлюза).
+        Возвращает False, если сохранять не нужно.
+        """
+        import ipaddress
+        connected = connected_routes_for_ports(self.node.ports)
+        own_ips = {r["ip"] for r in connected}
+        own_ips.update(str(p.get("ip_address", "")).strip() for p in self.node.ports)
+        if gw in own_ips:
+            messagebox.showerror(
+                "Ошибка",
+                f"Шлюз {gw} — это собственный адрес узла «{self.node.name}».\n"
+                "Укажите адрес соседнего маршрутизатора.")
+            return False
+        gw_addr = ipaddress.IPv4Address(gw)
+        in_connected = any(
+            gw_addr in ipaddress.IPv4Network(f"{r['destination']}/{r['cidr']}") for r in connected)
+        if not in_connected:
+            nets = ", ".join(f"{r['destination']}/{r['cidr']}" for r in connected) or "нет"
+            return messagebox.askyesno(
+                "Шлюз вне подключённых сетей",
+                f"Шлюз {gw} не входит ни в одну подключённую сеть узла «{self.node.name}» "
+                f"(подключённые сети: {nets}).\n\n"
+                "Узел не сможет передать пакет такому шлюзу, и маршрут работать не будет.\n"
+                "Сохранить маршрут всё равно?")
+        return True
 
 
 # ===========================================================================
@@ -520,37 +551,25 @@ class RoutingTableDialog:
     # Connected routes — динамически из портов узла
     # -------------------------------------------------------------------
     def _get_connected_routes(self) -> List[Dict[str, Any]]:
-        """Возвращает список connected routes из портов узла (read-only)."""
+        """Возвращает список connected routes из портов узла (read-only).
+
+        Порты с одинаковыми IP и маской (LAN-порты со встроенным коммутатором)
+        дают один маршрут — в колонке «Интерфейс» перечислены все порты группы.
+        """
         connected: List[Dict[str, Any]] = []
-        seen_keys = set()
-        for port in self.node.ports:
-            ip = port.get("ip_address", "")
-            mask = port.get("subnet_mask", "")
-            iface = port.get("name", "")
-            if not (ip and mask):
-                continue
-            # Нормализуем маску → CIDR
-            if str(mask).isdigit():
-                cidr = int(mask)
-            else:
-                cidr = decimal_mask_to_cidr(mask)
-            if cidr <= 0 or cidr > 32:
-                continue
-            try:
-                network = calculate_network(ip, str(cidr))
-            except Exception:
-                continue
-            key = (network, cidr, iface)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
+        for group in connected_routes_for_ports(self.node.ports):
+            ports = group["ports"]
+            source = f"auto: IP порта {group['ip']}/{group['cidr']}"
+            if len(ports) > 1:
+                source = f"auto: {group['ip']}/{group['cidr']}, коммутируемая группа из {len(ports)} портов"
             connected.append({
-                "destination": network,
-                "cidr": cidr,
+                "destination": group["destination"],
+                "cidr": group["cidr"],
                 "gateway": "0.0.0.0",
-                "interface": iface,
+                "interface": group["interface"],
+                "ip": group["ip"],
                 "metric": 0,
-                "source": f"auto: IP порта {ip}/{cidr}",
+                "source": source,
                 "type": "C",
             })
         return connected
@@ -575,7 +594,7 @@ class RoutingTableDialog:
         connected.sort(key=lambda r: (-r["cidr"], r["metric"]))
 
         for r in connected:
-            iid = f"connected_{r['destination']}_{r['cidr']}_{r['interface']}"
+            iid = f"connected_{r['destination']}_{r['cidr']}_{r['ip']}"
             self.tree.insert(
                 "", tk.END, iid=iid,
                 values=(

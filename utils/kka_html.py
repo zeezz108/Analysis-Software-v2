@@ -25,25 +25,109 @@
 Критичность V по методике ФСТЭК остаётся за Python: она требует поиска по
 базам CVE и БДУ размером почти два гигабайта. Готовые оценки вкладываются
 в страницу числами.
+
+JavaScript повторяет models/kka.build_kka_vector шаг в шаг, включая плацдарм
+после тупиковой цели и межсетевой экран: в страницу вкладываются узел-
+источник каждой точки входа и непроходимые для него вершины
+(models/topology_graph.firewall_blocked_map). Совпадение расчётов проверяет
+tests/test_graph_view_browser.py.
+
+Щелчок по этапу ККА показывает маршрут этапа — от его плацдарма, а не от
+точки входа: поле волны перестраивается на волну этого этапа.
 """
 
 from __future__ import annotations
 
 import html
 import json
-from typing import Dict, List, Mapping, Sequence
+from typing import Dict, Mapping, Sequence
 
-from models.kka import STAGE_PROFILES
+from models.kka import (NOTE_NO_PATH, NOTE_NO_TARGETS, STAGE_PROFILES,
+                        default_entry_point, entry_origins,
+                        firewall_page_data)
 
-__all__ = ["build_kka_html"]
+__all__ = ["build_kka_html", "LEVEL_TITLES", "script_json",
+           "FW_PANEL_CSS", "FW_PANEL_JS"]
 
 
+# ===================================================================
+# Блок «Межсетевой экран» — общий для страниц схем
+# ===================================================================
+# Раньше над схемой выводилось по строке на каждый закрытый узел: на схеме
+# из трёх ЛВС это 25 одинаковых строк «Заблокировано межсетевым экраном
+# узла … правилом …», и они занимали полэкрана. Теперь — одна строка-сводка
+# и раскрывающийся список, где узлы собраны по правилам экрана.
+#
+# Вставляется в шаблоны через .format(), поэтому фигурные скобки здесь
+# одинарные. Данные — подписи models.kka.firewall_label: {узел: причина}.
+
+FW_PANEL_CSS = """
+.fwbox { font-size:12.5px; color:#7C2D12; }
+.fwbox summary { cursor:pointer; list-style:none; display:flex;
+  align-items:center; gap:10px; flex-wrap:wrap; user-select:none; }
+.fwbox summary::-webkit-details-marker { display:none; }
+.fwtitle { font-weight:700; font-size:11px; letter-spacing:.03em;
+  padding:2px 9px; border-radius:10px; background:#D97706; color:#fff;
+  text-transform:uppercase; }
+.fwtoggle { margin-left:auto; color:#B45309; font-weight:600; white-space:nowrap; }
+.fwbox:not([open]) .fwtoggle::after { content:"Показать список ▾"; }
+.fwbox[open] .fwtoggle::after { content:"Скрыть ▴"; }
+.fwlist { max-height:38vh; overflow:auto; margin-top:6px; }
+.fwgroup { padding:7px 0 6px; border-top:1px solid #FCD34D; }
+.fwrule { font-weight:600; }
+.fwcount { font-weight:400; color:#92400E; margin-left:4px; }
+.fwnodes { display:flex; flex-wrap:wrap; gap:4px; margin-top:5px; }
+.fwnode { padding:1px 8px; border-radius:10px; background:#fff;
+  border:1px solid #FCD34D; color:#7C2D12; font-size:11.5px; }
+"""
+
+FW_PANEL_JS = """
+/* ---------- межсетевой экран: сводка и список по правилам ---------- */
+function fwEsc(t){ const d=document.createElement('div');
+  d.textContent = (t===undefined || t===null) ? '' : String(t); return d.innerHTML; }
+function fwPlural(n){ const t=n%100, d=n%10;
+  const w=(t>=11&&t<=14)?'узлов':(d===1?'узел':((d>=2&&d<=4)?'узла':'узлов'));
+  return n+' '+w; }
+/* Узлы с одной причиной — одной группой, в порядке узлов на схеме */
+function fwGroups(map, order){
+  map = map || {};
+  const ids = (order||[]).filter(n=>n in map);
+  for(const n in map) if(ids.indexOf(n)<0) ids.push(n);
+  const groups=[], at={};
+  ids.forEach(n=>{ const l=map[n];
+    if(!(l in at)){ at[l]=groups.length; groups.push({label:l, nodes:[]}); }
+    groups[at[l]].nodes.push(n); });
+  return groups;
+}
+/* Одна строка-сводка; список по правилам раскрывается по щелчку */
+function fwPanel(map, order, names, source){
+  const groups=fwGroups(map, order);
+  if(!groups.length) return '';
+  const total=groups.reduce((s,g)=>s+g.nodes.length, 0);
+  const verb=(total%10===1 && total%100!==11) ? 'закрыт' : 'закрыто';
+  const cap=t=>t ? t.charAt(0).toUpperCase()+t.slice(1) : t;
+  return '<details class="fwbox"><summary><span class="fwtitle">Межсетевой экран</span>'+
+    '<span>из «'+fwEsc(source)+'» межсетевым экраном '+verb+' <b>'+fwPlural(total)+'</b>'+
+    (groups.length>1 ? ' · правил: '+groups.length : '')+'</span>'+
+    '<span class="fwtoggle"></span></summary><div class="fwlist">'+
+    groups.map(g=>'<div class="fwgroup"><div class="fwrule">'+fwEsc(cap(g.label))+
+      '<span class="fwcount">— '+fwPlural(g.nodes.length)+'</span></div>'+
+      '<div class="fwnodes">'+g.nodes.map(n=>'<span class="fwnode">'+
+        fwEsc((names&&names[n])||n)+'</span>').join('')+'</div></div>').join('')+
+    '</div></details>';
+}
+"""
+
+
+# Подписи уровней по буквенным кодам. Аппаратный уровень встречается и
+# с латинской «a», и с кириллической «а» — оба написания допустимы.
+# Незнакомый код показывается как есть, страница от него не ломается.
 LEVEL_TITLES = {
     "ω": "Точки входа", "f": "Физический", "z": "Канальный", "l": "Сетевой",
     "t": "Транспортный", "d": "Сеансовый", "r": "Представления",
     "q": "Прикладной", "i": "Драйверы", "w": "Разграничение доступа",
     "p": "Управление файлами", "v": "Управление процессами",
-    "a": "Аппаратный", "h": "Пользовательский",
+    "a": "Аппаратный", "а": "Аппаратный", "h": "Пользовательский",
 }
 
 # Цвета глубины волны: чем дальше фронт, тем «горячее»
@@ -68,6 +152,29 @@ def _clean(name: str) -> str:
     return str(name or "").split("||", 1)[0].strip()
 
 
+def script_json(data: object) -> str:
+    """JSON для вставки внутрь <script>…</script>.
+
+    json.dumps не экранирует «</»: имя узла или программы вида
+    «Evil </script><script>…» закрыло бы блок скрипта раньше времени,
+    страница сломалась бы, а вставленный код выполнился. «<\\/» внутри
+    строки JavaScript означает тот же «</», а «<\\!--» — тот же «<!--»
+    (иначе разбор скрипта уходит в особый режим и тоже ломается).
+    """
+    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    return (text.replace("</", "<\\/").replace("<!--", "<\\!--")
+            .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
+
+
+def _entry_title(graph, vid: str, origin: str, names: Mapping[str, str]) -> str:
+    """Подпись точки входа в списке: откуда через неё приходит атака."""
+    vertex = graph.vertices[vid]
+    title = f"{vertex.node_name} · {_clean(vertex.name)}"
+    if origin and origin != vertex.node_id and origin in names:
+        title += f" ← {names[origin]}"
+    return title
+
+
 def build_kka_html(graph, board,
                    assessments: Mapping[str, object],
                    cwe_map: Mapping[str, Sequence[int]],
@@ -76,7 +183,7 @@ def build_kka_html(graph, board,
 
     Args:
         graph: TopologyGraph — граф компонентов всей топологии
-        board: схема сети (нужен порядок узлов)
+        board: схема сети (нужен порядок узлов и межсетевые экраны)
         assessments: оценки критичности по id вершины (FSTECAssessment)
         cwe_map: классы слабостей по id вершины — по ним подбираются
             цели этапов ККА
@@ -90,29 +197,31 @@ def build_kka_html(graph, board,
         if node_id not in order:
             order.append(node_id)
 
-    node_names = {}
+    node_names = {node.id: node.name for node in board.nodes}
     for node_id in order:
         ids = graph.by_node.get(node_id) or []
         node_names[node_id] = (graph.vertices[ids[0]].node_name
-                               if ids else node_id)
+                               if ids else node_names.get(node_id, node_id))
 
     vertices: Dict[str, dict] = {}
     for vid, vertex in graph.vertices.items():
-        level = "ω" if vertex.is_entry_point else vertex.level_code
+        level = "ω" if vertex.is_entry_point else str(vertex.level_code or "")
         item = {
             "n": _clean(vertex.name),
             "i": vertex.identifier,
             "nd": vertex.node_id,
             "nn": vertex.node_name,
             "lv": level,
-            "lt": LEVEL_TITLES.get(level, level),
+            "lt": LEVEL_TITLES.get(level, level or "—"),
             "r": vertex.role,
             "t": vertex.component_type,
             "tg": bool(vertex.is_target),
         }
         assessment = assessments.get(vid)
         if assessment is not None:
-            item["V"] = round(float(getattr(assessment, "V", 0.0) or 0.0), 2)
+            # Критичность без округления: по ней выбирается самый опасный
+            # маршрут, и округление давало бы расхождение с расчётом в Python
+            item["V"] = float(getattr(assessment, "V", 0.0) or 0.0)
             item["cl"] = getattr(assessment, "level", "")
             item["cve"] = getattr(assessment, "cve_id", "")
             item["bdu"] = getattr(assessment, "bdu_id", "")
@@ -122,16 +231,25 @@ def build_kka_html(graph, board,
             item["w"] = sorted(cwe)
         vertices[vid] = item
 
+    origins = entry_origins(graph, board)
+    firewall = firewall_page_data(graph, board)
+
     data = {
         "adj": {vid: [t for t in targets if t in graph.vertices]
                 for vid, targets in graph.adjacency.items()},
         "v": vertices,
-        "ent": [[vid, f"{graph.vertices[vid].node_name} · "
-                      f"{_clean(graph.vertices[vid].name)}"]
+        "ent": [[vid, _entry_title(graph, vid, origins.get(vid, ""),
+                                   node_names)]
                 for vid in graph.entry_points],
+        "def": default_entry_point(graph, board, origins),
+        "org": origins,
+        "blk": firewall["blk"],
+        "fw": firewall["fw"],
         "nodes": [[nid, node_names[nid]] for nid in order],
+        "names": node_names,
         "depth": DEPTH_COLORS,
         "crit": CRIT_COLORS,
+        "notes": {"none": NOTE_NO_TARGETS, "path": NOTE_NO_PATH},
         "stages": [
             {"n": p.number, "name": p.name, "at": p.attack_type,
              "capec": p.capec_chain, "cwe": sorted(p.cwe_profile),
@@ -145,8 +263,8 @@ def build_kka_html(graph, board,
              f"рёбер {graph.edge_count} · с оценкой критичности {assessed}")
 
     return _PAGE.format(title=_esc(title), stats=_esc(stats),
-                        data=json.dumps(data, ensure_ascii=False,
-                                        separators=(",", ":")))
+                        data=script_json(data),
+                        fw_css=FW_PANEL_CSS, fw_js=FW_PANEL_JS)
 
 
 _PAGE = """<!doctype html>
@@ -163,7 +281,8 @@ _PAGE = """<!doctype html>
 }}
 * {{ box-sizing:border-box; }}
 body {{ margin:0; background:var(--paper); color:var(--ink);
-  font:14px/1.5 "Segoe UI",system-ui,sans-serif; overflow:hidden; }}
+  font:14px/1.5 "Segoe UI",system-ui,sans-serif; overflow:hidden;
+  height:100vh; display:flex; flex-direction:column; }}
 header {{ display:flex; align-items:center; gap:16px; flex-wrap:wrap;
   padding:10px 18px; background:var(--panel);
   border-bottom:1px solid var(--rule); }}
@@ -181,7 +300,16 @@ button {{ font:inherit; font-size:13px; padding:4px 12px; cursor:pointer;
   background:var(--surface); color:var(--ink); }}
 button:hover, select:hover {{ border-color:var(--accent); }}
 button.on {{ background:var(--accent); color:#fff; border-color:var(--accent); }}
-main {{ display:flex; height:calc(100vh - 92px); }}
+main {{ display:flex; flex:1; min-height:0; }}
+#fwbar {{ padding:7px 18px; background:#FFFBEB;
+  border-bottom:1px solid #FCD34D; }}
+{fw_css}
+.stage.sel {{ box-shadow:0 0 0 2px var(--accent); }}
+.stage {{ cursor:pointer; }}
+.blocked {{ margin-top:12px; padding:7px 9px; border-radius:6px;
+  background:#FFFBEB; border:1px solid #FCD34D; color:#7C2D12; font-size:12px; }}
+.stage .fwnote {{ margin-top:4px; padding:5px 7px; border-radius:5px;
+  background:#FFFBEB; border:1px solid #FCD34D; color:#7C2D12; font-size:11.5px; }}
 #left {{ width:330px; border-right:1px solid var(--rule);
   background:var(--panel); overflow:auto; }}
 #stage {{ flex:1; overflow:hidden; cursor:grab; background:var(--paper); }}
@@ -239,6 +367,7 @@ svg {{ display:block; }}
   <button id="clear">Сбросить маршрут</button>
   <span id="wavestat" class="stats"></span>
 </div>
+<div id="fwbar" hidden></div>
 <main>
   <div id="left">
     <div class="tabs">
@@ -264,7 +393,7 @@ const svg=document.getElementById('svg'), world=document.getElementById('world')
       stage=document.getElementById('stage'), entrySel=document.getElementById('entry'),
       paneT=document.getElementById('pane-t'), paneS=document.getElementById('pane-s'),
       info=document.getElementById('info'), routeBox=document.getElementById('route'),
-      waveStat=document.getElementById('wavestat');
+      waveStat=document.getElementById('wavestat'), fwBar=document.getElementById('fwbar');
 const NS='http://www.w3.org/2000/svg';
 let W=1200, H=800;
 
@@ -274,22 +403,61 @@ function el(tag, attrs, text){{ const n=document.createElementNS(NS, tag);
   for(const k in attrs) n.setAttribute(k, attrs[k]);
   if(text!==undefined) n.textContent=text;
   return n; }}
+function fmtV(v){{ return (Math.round((v||0)*100)/100).toFixed(2); }}
+/* Шаги — всегда число переходов (рёбер): маршрут из N вершин делает N−1 шаг.
+   То же определение, что KKAStage.steps и steps_word в models/kka.py. */
+function stepsWord(n){{ const t=n%100, d=n%10;
+  const w=(t>=11&&t<=14)?'шагов':(d===1?'шаг':((d>=2&&d<=4)?'шага':'шагов'));
+  return n+' '+w; }}
+
+/* ---------- межсетевой экран ---------- */
+/* Узел-источник трафика: для точки входа — откуда через неё приходит атака
+   (WAN-порт — «Интернет»), для этапов ККА после первого — узел цели
+   предыдущего этапа. Вершины узлов, трафик к которым из источника запрещён
+   экраном, волна не проходит (models/topology_graph.impassable_vertices). */
+const blockedCache={{}};
+function blockedOf(origin){{
+  if(!(origin in blockedCache)) blockedCache[origin]=new Set(D.blk[origin]||[]);
+  return blockedCache[origin]; }}
+function originOf(entry){{ return D.org[entry] || (D.v[entry] ? D.v[entry].nd : ''); }}
+function blockedNodes(origin){{ return Object.keys(D.fw[origin]||{{}}); }}
+{fw_js}
+/* Пояснение к этапу, цели которого закрыты экраном. Дословно как
+   models.kka.firewall_note: узлы с одной причиной — вместе, длинный
+   список — «и ещё N узлов» */
+function namesText(names){{
+  const q=names.map(n=>'«'+n+'»');
+  if(q.length<=4) return q.join(', ');
+  return q.slice(0,3).join(', ')+' и ещё '+fwPlural(q.length-3);
+}}
+function stageFwNote(origin, nodes){{
+  const m=D.fw[origin]||{{}}, groups=[], at={{}};
+  nodes.forEach(n=>{{ const l=m[n]||'межсетевой экран';
+    if(!(l in at)){{ at[l]=groups.length; groups.push([l, []]); }}
+    groups[at[l]][1].push(D.names[n]||n); }});
+  return 'Этап не реализуется: цели закрыты межсетевым экраном — '+
+    groups.map(g=>namesText(g[1])+' ('+g[0]+')').join('; ');
+}}
 
 /* ---------- волновой алгоритм (алгоритм Ли) ---------- */
 /* Тот же обход, что в models/wave.py: фронт волны шаг за шагом,
    у каждой вершины запоминаются все предшественники кратчайшего пути. */
-function propagate(entry){{
+function propagate(entry, blocked){{
   const dist={{}}, preds={{}}, order=[];
+  let maxDepth=0;
+  if(blocked && blocked.has(entry))
+    return {{dist:dist, preds:preds, order:order, maxDepth:0, entry:entry}};
   dist[entry]=0; preds[entry]=[]; order.push(entry);
-  let frontier=[entry], maxDepth=0;
+  let frontier=[entry];
   while(frontier.length){{
     const next=[];
     for(const v of frontier){{
       const d=dist[v]+1;
       for(const t of (D.adj[v]||[])){{
+        if(blocked && blocked.has(t)) continue;
         if(!(t in dist)){{ dist[t]=d; preds[t]=[v]; next.push(t); order.push(t);
           if(d>maxDepth) maxDepth=d; }}
-        else if(dist[t]===d){{ preds[t].push(v); }}
+        else if(dist[t]===d && preds[t].indexOf(v)<0){{ preds[t].push(v); }}
       }}
     }}
     frontier=next;
@@ -301,11 +469,11 @@ function propagate(entry){{
    у вершины их столько, сколько суммарно у её предшественников. */
 function countRoutes(field){{
   const counts={{}};
-  counts[field.entry]=1;
   for(const vid of field.order){{
-    if(vid===field.entry) continue;
+    const preds=field.preds[vid];
+    if(!preds.length){{ counts[vid]=1; continue; }}
     let total=0;
-    for(const p of field.preds[vid]) total+=(counts[p]||0);
+    for(const p of preds) total+=(counts[p]||0);
     counts[vid]=total;
   }}
   return counts;
@@ -343,26 +511,61 @@ function vOf(vid){{ const it=D.v[vid]; return (it && it.V) || 0; }}
 
 /* ---------- вектор ККА ---------- */
 /* Повторяет models/kka.build_kka_vector: цель этапа — вершина с уязвимостью
-   нужного класса CWE на новом узле, по возможности глубже предыдущей. */
+   нужного класса CWE на новом узле, по возможности глубже предыдущей.
+   Следующий этап стартует с плацдарма в захваченном узле: с самой цели,
+   если из неё есть выход, иначе с несущей вершины того же узла — иначе
+   тупиковая цель (ARP, IP-адрес, файловая система) обрывала бы вектор. */
+function footholdOf(route, target){{
+  if((D.adj[target]||[]).length) return target;
+  const nd=D.v[target].nd;
+  for(let i=route.length-2; i>=0; i--){{
+    const v=route[i];
+    if(D.v[v].nd===nd && (D.adj[v]||[]).length) return v;
+  }}
+  return route.length>=2 ? route[route.length-2] : target;
+}}
+
+function explainMissing(profile, position, origin, blocked, matches){{
+  const stage={{profile:profile, reachable:false, source:position,
+    origin:origin, blockedNodes:[]}};
+  const anywhere=Object.keys(D.v).filter(matches);
+  if(!anywhere.length){{ stage.note=D.notes.none; return stage; }}
+  if(blocked.size){{
+    const free=propagate(position, null);
+    const nodes=[...new Set(anywhere.filter(v=>v in free.dist)
+                                     .map(v=>D.v[v].nd))].sort();
+    if(nodes.length){{
+      stage.blockedNodes=nodes;
+      stage.note=stageFwNote(origin, nodes);
+      return stage;
+    }}
+  }}
+  stage.note=D.notes.path;
+  return stage;
+}}
+
 function buildKKA(entry){{
-  const base=propagate(entry), nodeDepth={{}};
+  const base=propagate(entry, null), nodeDepth={{}};
   for(const vid in base.dist){{
     const nd=D.v[vid].nd;
     if(!(nd in nodeDepth) || base.dist[vid]<nodeDepth[nd]) nodeDepth[nd]=base.dist[vid];
   }}
-  let position=entry, reached=-1;
+  let position=entry, origin=originOf(entry), reached=-1;
   const used=new Set(), result=[];
   D.stages.forEach((profile, index)=>{{
-    const wave=propagate(position), counts=countRoutes(wave);
+    const blocked=blockedOf(origin);
+    const wave=propagate(position, blocked), counts=countRoutes(wave);
     const profileCwe=new Set(profile.cwe);
+    const matches=(vid)=>{{
+      const item=D.v[vid];
+      return vid!==position && ('V' in item) && !!item.w &&
+        item.w.some(x=>profileCwe.has(x)) && !used.has(item.nd);
+    }};
     const suitable=(minDepth)=>{{
       const out=[];
       for(const vid in wave.dist){{
-        const item=D.v[vid];
-        if(vid===position || !('V' in item) || !item.w) continue;
-        if(used.has(item.nd)) continue;
-        if((nodeDepth[item.nd]||0) < minDepth) continue;
-        if(!item.w.some(x=>profileCwe.has(x))) continue;
+        if(!matches(vid)) continue;
+        if((nodeDepth[D.v[vid].nd]||0) < minDepth) continue;
         out.push(vid);
       }}
       return out;
@@ -370,9 +573,7 @@ function buildKKA(entry){{
     let candidates=suitable(reached+1);
     if(!candidates.length) candidates=suitable(0);
     if(!candidates.length){{
-      result.push({{profile:profile, reachable:false,
-        note:'Нет достижимых компонентов с уязвимостями этого класса '+
-             'на новых узлах — этап не реализуется'}});
+      result.push(explainMissing(profile, position, origin, blocked, matches));
       return;
     }}
     const last = index === D.stages.length-1;
@@ -390,11 +591,14 @@ function buildKKA(entry){{
       if(better) target=vid;
     }}
     const path=restoreRoute(wave, target);
+    const foothold=footholdOf(path, target);
     result.push({{profile:profile, reachable:true, target:target, route:path,
-      count:counts[target]||0, V:vOf(target), source:position}});
+      count:counts[target]||0, V:vOf(target), source:position,
+      origin:origin, foothold:foothold}});
     used.add(D.v[target].nd);
     reached=Math.max(reached, nodeDepth[D.v[target].nd]||0);
-    position=target;
+    position=foothold;
+    origin=D.v[target].nd;
   }});
   return result;
 }}
@@ -407,7 +611,11 @@ function buildKKA(entry){{
 const R=13, GAP=5, CELL_COLS=3;
 const CELL_W=R*2+GAP, ROW_H=R*2+GAP;
 const STEP_X=CELL_COLS*CELL_W+16, LEFT=200, TOP=58, PAD=26, LANE_PAD=15;
-let field=null, counts={{}}, entryId='', selected='', route=[], posOf={{}};
+/* entryField — волна от точки входа; field — то, что нарисовано сейчас:
+   волна от точки входа или, после щелчка по этапу ККА, волна этапа
+   от его плацдарма. */
+let entryField=null, field=null, counts={{}}, entryId='', selected='',
+    route=[], posOf={{}}, vector=[], stageView=null;
 
 function depthColour(depth){{
   if(!field || !field.maxDepth) return D.depth[0];
@@ -484,7 +692,7 @@ function drawField(){{
         g.appendChild(el('text', {{x:cx, y:cy+3.5}}, item.i.slice(0,4)));
         g.appendChild(el('title', {{}},
           item.nn + ' · ' + item.n + '\\n' + item.i + ' · ' + item.lt +
-          ('V' in item ? '\\nV ' + item.V + ' · ' + item.cl : '')));
+          ('V' in item ? '\\nV ' + fmtV(item.V) + ' · ' + item.cl : '')));
         g.addEventListener('click', ev=>{{ ev.stopPropagation();
           pickTarget(vid); }});
         world.appendChild(g);
@@ -555,56 +763,67 @@ window.addEventListener('mouseup', ()=>{{ drag=null; stage.classList.remove('dra
 const grouped={{}};
 for(const vid in D.v) (grouped[D.v[vid].nd]=grouped[D.v[vid].nd]||[]).push(vid);
 
+
 function fillTargets(){{
-  if(!field){{ paneT.innerHTML='<div class="muted">Выберите точку входа ω</div>';
+  if(!entryField){{ paneT.innerHTML='<div class="muted">Выберите точку входа ω</div>';
     return; }}
+  const entryCounts=countRoutes(entryField);
   const rows=[];
-  for(const vid in field.dist){{
+  for(const vid in entryField.dist){{
     const item=D.v[vid];
     if(!item.tg) continue;
     rows.push(vid);
   }}
   /* Сортировка по критичности: без оценки — по глубине, как в поле волны */
-  rows.sort((a,b)=>(vOf(b)-vOf(a)) || (field.dist[a]-field.dist[b]));
-  paneT.innerHTML = rows.length ? rows.map(vid=>{{
-    const item=D.v[vid], n=counts[vid]||0;
+  rows.sort((a,b)=>(vOf(b)-vOf(a)) || (entryField.dist[a]-entryField.dist[b]));
+  const closed=blockedNodes(originOf(entryId)).length;
+  paneT.innerHTML = (rows.length ? rows.map(vid=>{{
+    const item=D.v[vid], n=entryCounts[vid]||0;
     const chip = ('cl' in item)
       ? '<span class="chip" style="background:'+(D.crit[item.cl]||'#64748B')+
-        '">'+esc(item.cl)+' '+item.V+'</span> ' : '';
+        '">'+esc(item.cl)+' '+fmtV(item.V)+'</span> ' : '';
     return '<div class="row" data-id="'+esc(vid)+'">'+chip+
       '<b>'+esc(item.n)+'</b><div class="sub">'+esc(item.nn)+' · '+
       esc(item.i)+' · '+esc(item.lt)+'</div>'+
-      '<div class="sub">шагов '+field.dist[vid]+' · маршрутов '+
+      '<div class="sub">'+stepsWord(entryField.dist[vid])+' · маршрутов '+
       n.toLocaleString('ru-RU')+'</div></div>';
-  }}).join('') : '<div class="muted">Целевых объектов не достигнуто</div>';
+  }}).join('') : '<div class="muted">Целевых объектов не достигнуто</div>')
+  + (closed ? '<div class="blocked">Межсетевой экран закрывает ещё '+
+      fwPlural(closed)+' — их список в строке над схемой</div>' : '');
   paneT.querySelectorAll('.row').forEach(r=>
-    r.onclick=()=>pickTarget(r.dataset.id));
+    r.onclick=()=>{{ showEntryField(); pickTarget(r.dataset.id); }});
 }}
 
 function fillStages(){{
-  if(!field){{ paneS.innerHTML='<div class="muted">Выберите точку входа ω</div>';
+  if(!entryField){{ paneS.innerHTML='<div class="muted">Выберите точку входа ω</div>';
     return; }}
-  const vector=buildKKA(entryId);
-  paneS.innerHTML=vector.map(stage=>{{
+  paneS.innerHTML=vector.map((stage, k)=>{{
     const p=stage.profile;
     let body;
     if(stage.reachable){{
       const item=D.v[stage.target];
       body='<div class="sub">ЦО: <b>'+esc(item.n)+'</b> · '+esc(item.nn)+'</div>'+
-        '<div class="sub">'+stage.route.length+' шагов · маршрутов '+
+        '<div class="sub">'+stepsWord(stage.route.length-1)+' · маршрутов '+
         stage.count.toLocaleString('ru-RU')+
-        (stage.V?' · V '+stage.V.toFixed(2):'')+'</div>';
+        (stage.V?' · V '+fmtV(stage.V):'')+'</div>';
+      if(stage.foothold && stage.foothold!==stage.target){{
+        const f=D.v[stage.foothold];
+        body+='<div class="sub">цель — тупик, следующий этап начинается с «'+
+          esc(f.n)+'» ('+esc(f.i)+') того же узла</div>';
+      }}
     }} else {{
-      body='<div class="sub">'+esc(stage.note)+'</div>';
+      const fw=stage.blockedNodes && stage.blockedNodes.length;
+      body='<div class="'+(fw?'fwnote':'sub')+'">'+esc(stage.note)+'</div>';
     }}
-    return '<div class="stage" style="border-left-color:'+p.col+'" '+
-      (stage.reachable?'data-id="'+esc(stage.target)+'"':'')+'>'+
+    const sel = (stageView===stage) ? ' sel' : '';
+    return '<div class="stage'+sel+'" style="border-left-color:'+p.col+'" '+
+      'data-k="'+k+'">'+
       '<h4 style="color:'+p.col+'">α'+p.n+' · '+esc(p.name)+'</h4>'+
-      '<div class="sub">ПКА: '+esc(p.at)+' · '+esc(p.capec)+'</div>'+
+      '<div class="sub">'+esc(p.at)+' · '+esc(p.capec)+'</div>'+
       body+'<div class="sub">'+esc(p.res)+'</div></div>';
   }}).join('');
-  paneS.querySelectorAll('.stage[data-id]').forEach(s=>
-    s.onclick=()=>pickTarget(s.dataset.id));
+  paneS.querySelectorAll('.stage').forEach(card=>
+    card.onclick=()=>pickStage(vector[Number(card.dataset.k)]));
 }}
 
 function showInfo(vid){{
@@ -613,11 +832,12 @@ function showInfo(vid){{
     ['Наименование', item.n], ['Уровень', item.lt],
     ['Роль', item.r||'—'], ['Тип', item.t]];
   if(field && vid in field.dist){{
-    rows.push(['Шагов от ω', field.dist[vid]]);
+    rows.push([stageView ? 'Шагов от начала этапа' : 'Шагов от ω',
+               field.dist[vid]]);
     rows.push(['Кратчайших маршрутов', (counts[vid]||0).toLocaleString('ru-RU')]);
   }}
   if('V' in item){{
-    rows.push(['Критичность V', item.V+' — '+item.cl]);
+    rows.push(['Критичность V', fmtV(item.V)+' — '+item.cl]);
     if(item.cve) rows.push(['CVE', item.cve]);
     if(item.bdu) rows.push(['БДУ ФСТЭК', item.bdu]);
     if(item.dl) rows.push(['Срок устранения', item.dl]);
@@ -635,7 +855,40 @@ function showRoute(){{
     prev=item.nd;
     return '<li'+(cross?' class="cross"':'')+'>'+esc(item.nn)+' · '+
       esc(item.n)+' <span class="muted">('+esc(item.i)+')</span></li>';
-  }}).join('');
+  }}).join('') + '<li class="muted">'+stepsWord(route.length-1)+'</li>';
+}}
+
+function markStages(){{
+  paneS.querySelectorAll('.stage').forEach(card=>
+    card.classList.toggle('sel', vector[Number(card.dataset.k)]===stageView));
+}}
+
+function setWaveStat(){{
+  if(!field){{ waveStat.textContent=''; return; }}
+  const base='достигнуто '+Object.keys(field.dist).length+' вершин · глубина '+
+    field.maxDepth;
+  if(stageView){{
+    const src=D.v[stageView.source];
+    waveStat.textContent='поле волны этапа α'+stageView.profile.n+
+      ' от «'+src.nn+' · '+src.n+'» · '+base;
+  }} else waveStat.textContent=base;
+}}
+
+/* Межсетевой экран: строка под панелью инструментов — сколько узлов
+   волна из текущего источника не проходит; список по правилам — по щелчку */
+function setFwBar(origin){{
+  const page=origin ? fwPanel(D.fw[origin], D.nodes.map(n=>n[0]), D.names,
+                              D.names[origin]||origin) : '';
+  fwBar.hidden=!page;
+  fwBar.innerHTML=page;
+}}
+
+/* Поле от точки входа — после просмотра этапа возвращаемся к нему */
+function showEntryField(){{
+  if(!stageView) return;
+  stageView=null; field=entryField; counts=countRoutes(field);
+  route=[]; selected='';
+  drawField(); setWaveStat(); setFwBar(originOf(entryId)); markStages();
 }}
 
 function pickTarget(vid){{
@@ -644,6 +897,26 @@ function pickTarget(vid){{
   paneT.querySelectorAll('.row').forEach(r=>
     r.classList.toggle('sel', r.dataset.id===vid));
   showInfo(vid); showRoute(); drawRoute();
+}}
+
+/* Щелчок по этапу ККА: рисуется посчитанный маршрут этапа — от его
+   плацдарма, а не от точки входа. Для этого поле перестраивается: это
+   волна этапа с учётом межсетевого экрана его узла-источника. */
+function pickStage(st){{
+  if(!st) return;
+  if(!st.reachable){{
+    showEntryField();
+    route=[]; selected=''; drawRoute(); showRoute();
+    info.innerHTML='<dt>Этап α'+st.profile.n+'</dt><dd>'+esc(st.note)+'</dd>';
+    return;
+  }}
+  stageView=st;
+  field=propagate(st.source, blockedOf(st.origin));
+  counts=countRoutes(field);
+  route=st.route.slice();
+  selected=st.target;
+  drawField(); setWaveStat(); setFwBar(st.origin); markStages();
+  showInfo(st.target); showRoute();
 }}
 
 /* ---------- вкладки ---------- */
@@ -658,23 +931,24 @@ D.ent.forEach(e=>{{ const o=document.createElement('option');
   o.value=e[0]; o.textContent=e[1]; entrySel.appendChild(o); }});
 entrySel.onchange=()=>{{
   entryId=entrySel.value;
-  field=entryId?propagate(entryId):null;
+  entryField=entryId?propagate(entryId, blockedOf(originOf(entryId))):null;
+  field=entryField; stageView=null;
   counts=field?countRoutes(field):{{}};
+  vector=entryId?buildKKA(entryId):[];
   selected=''; route=[];
-  waveStat.textContent = field
-    ? ('достигнуто '+Object.keys(field.dist).length+' вершин · глубина '+field.maxDepth)
-    : '';
-  drawField(); fillTargets();
-  if(!paneS.hidden) fillStages();
+  setWaveStat(); setFwBar(entryId?originOf(entryId):'');
+  drawField(); fillTargets(); fillStages();
   routeBox.innerHTML='<li class="muted">не выбран</li>';
   info.innerHTML='<dd class="muted">Выберите цель или щёлкните вершину</dd>';
 }};
-document.getElementById('clear').onclick=()=>{{ selected=''; route=[];
+document.getElementById('clear').onclick=()=>{{
+  showEntryField(); selected=''; route=[];
   paneT.querySelectorAll('.row').forEach(r=>r.classList.remove('sel'));
   drawRoute(); showRoute();
   info.innerHTML='<dd class="muted">Выберите цель или щёлкните вершину</dd>'; }};
 
-if(D.ent.length){{ entrySel.value=D.ent[0][0]; }}
+/* По умолчанию — точка входа, обращённая к Интернету */
+if(D.ent.length){{ entrySel.value=D.def || D.ent[0][0]; }}
 entrySel.onchange();
 </script>
 </body></html>

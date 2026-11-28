@@ -33,74 +33,109 @@ Grafy_1_ARM.jpg: вершины-компоненты по уровням, рёб
 from __future__ import annotations
 
 import html
-import json
 from collections import defaultdict
 from typing import Dict, List, Mapping, Tuple
 
-from models.threat_graph import (GraphLevel, LEVEL_LABELS, LEVEL_PREFIXES,
-                                 ThreatGraph)
+from models.threat_graph import GraphLevel, LEVEL_LABELS, ThreatGraph
+from utils.graph_html import wrap_label
+from utils.kka_html import script_json
 
 __all__ = ["build_node_graph_html"]
 
 
+def _level(name: str):
+    """Уровень GraphLevel по имени или None, если в модели его нет.
+
+    Модель графа узла может добавлять и переименовывать уровни; страница
+    не должна падать на импорте из-за отсутствующего члена перечисления.
+    """
+    return getattr(GraphLevel, name, None)
+
+
+def _by_name(table: Dict[str, object]) -> Dict[object, object]:
+    """Словарь «имя уровня → значение» в «уровень → значение»."""
+    return {_level(name): value for name, value in table.items()
+            if _level(name) is not None}
+
+
 # Место уровня в сетке: (ряд, колонка). Повторяет эталонный граф узла —
 # стек ЭМВОС верхней строкой, подсистемы ядра под сетевым блоком.
-LAYOUT_MAP: Dict[GraphLevel, Tuple[int, int]] = {
-    GraphLevel.ENTRY_POINT:    (0, 0),
-    GraphLevel.PHYSICAL:       (0, 1),
-    GraphLevel.DATA_LINK:      (0, 2),
-    GraphLevel.NETWORK:        (0, 3),
-    GraphLevel.TRANSPORT:      (0, 4),
-    GraphLevel.SESSION:        (0, 5),
-    GraphLevel.PRESENTATION:   (0, 6),
-    GraphLevel.APPLICATION:    (0, 7),
-    GraphLevel.DRIVERS:        (1, 2),
-    GraphLevel.ACCESS_CONTROL: (1, 3),
-    GraphLevel.FILE_SYSTEM:    (1, 4),
-    GraphLevel.PROCESS_MGMT:   (1, 5),
-    GraphLevel.NET_APPS:       (1, 7),
-    GraphLevel.HARDWARE:       (2, 0),
-    GraphLevel.USER:           (3, 0),
-}
+# Уровень, которого здесь нет, встаёт отдельной строкой внизу (UNKNOWN_ROW)
+LAYOUT_MAP: Dict[GraphLevel, Tuple[int, int]] = _by_name({
+    "ENTRY_POINT":    (0, 0),
+    "PHYSICAL":       (0, 1),
+    "DATA_LINK":      (0, 2),
+    "NETWORK":        (0, 3),
+    "TRANSPORT":      (0, 4),
+    "SESSION":        (0, 5),
+    "PRESENTATION":   (0, 6),
+    "APPLICATION":    (0, 7),
+    "DRIVERS":        (1, 2),
+    "ACCESS_CONTROL": (1, 3),
+    "FILE_SYSTEM":    (1, 4),
+    "PROCESS_MGMT":   (1, 5),
+    "NET_APPS":       (1, 7),
+    "HARDWARE":       (2, 0),
+    "USER":           (3, 0),
+})
+UNKNOWN_ROW = 4
 
-LEVEL_COLORS = {
-    GraphLevel.ENTRY_POINT:    "#B45309",
-    GraphLevel.PHYSICAL:       "#0E7490",
-    GraphLevel.DATA_LINK:      "#0891B2",
-    GraphLevel.NETWORK:        "#0D9488",
-    GraphLevel.TRANSPORT:      "#4D7C0F",
-    GraphLevel.SESSION:        "#A16207",
-    GraphLevel.PRESENTATION:   "#C2410C",
-    GraphLevel.APPLICATION:    "#B91C1C",
-    GraphLevel.DRIVERS:        "#6D28D9",
-    GraphLevel.ACCESS_CONTROL: "#7C3AED",
-    GraphLevel.FILE_SYSTEM:    "#8B5CF6",
-    GraphLevel.PROCESS_MGMT:   "#7E22CE",
-    GraphLevel.NET_APPS:       "#9F1239",
-    GraphLevel.HARDWARE:       "#475569",
-    GraphLevel.USER:           "#0F766E",
-}
+LEVEL_COLORS = _by_name({
+    "ENTRY_POINT":    "#B45309",
+    "PHYSICAL":       "#0E7490",
+    "DATA_LINK":      "#0891B2",
+    "NETWORK":        "#0D9488",
+    "TRANSPORT":      "#4D7C0F",
+    "SESSION":        "#A16207",
+    "PRESENTATION":   "#C2410C",
+    "APPLICATION":    "#B91C1C",
+    "DRIVERS":        "#6D28D9",
+    "ACCESS_CONTROL": "#7C3AED",
+    "FILE_SYSTEM":    "#8B5CF6",
+    "PROCESS_MGMT":   "#7E22CE",
+    "NET_APPS":       "#9F1239",
+    "HARDWARE":       "#475569",
+    "USER":           "#0F766E",
+})
 
 # Полосы-заголовки над колонками, как на эталоне: розовая «Точки входа»,
 # голубой «Аппаратный», зелёный «Системный уровень», жёлтый «Прикладной».
 # Подсистемы ядра, аппаратный и пользовательский уровни идут своими
 # полосами ниже.
 LEVEL_GROUPS = [
-    ("Точки входа", "#E9C6C6", [GraphLevel.ENTRY_POINT]),
-    ("Аппаратный", "#C3DCEC", [GraphLevel.PHYSICAL]),
-    ("Системный уровень", "#D9E7C6", [GraphLevel.DATA_LINK,
-                                      GraphLevel.NETWORK,
-                                      GraphLevel.TRANSPORT]),
-    ("Прикладной уровень", "#F7F2C4", [GraphLevel.SESSION,
-                                       GraphLevel.PRESENTATION,
-                                       GraphLevel.APPLICATION,
-                                       GraphLevel.NET_APPS]),
+    (title, colour, [lvl for lvl in map(_level, names) if lvl is not None])
+    for title, colour, names in (
+        ("Точки входа", "#E9C6C6", ["ENTRY_POINT"]),
+        ("Аппаратный", "#C3DCEC", ["PHYSICAL"]),
+        ("Системный уровень", "#D9E7C6", ["DATA_LINK", "NETWORK",
+                                          "TRANSPORT"]),
+        ("Прикладной уровень", "#F7F2C4", ["SESSION", "PRESENTATION",
+                                           "APPLICATION", "NET_APPS"]),
+    )
 ]
+
+# Уровни, которые идут одной длинной горизонтальной строкой
+WIDE_LEVELS = {lvl for lvl in (_level("HARDWARE"), _level("USER"))
+               if lvl is not None}
+
+
+def _level_caption(level) -> str:
+    """Подпись уровня; у незнакомого — его имя из перечисления."""
+    caption = LEVEL_LABELS.get(level, "")
+    if not caption:
+        caption = str(getattr(level, "name", level) or "").replace("_", " ")
+    return caption.replace("\n", " ")
+
+
+def _place(level) -> Tuple[int, int]:
+    """Ряд и колонка уровня; незнакомый — в отдельный нижний ряд."""
+    return LAYOUT_MAP.get(level, (UNKNOWN_ROW, 0))
 
 ROW_BANDS = {
     1: ("", "#D6D2E8"),                       # подсистемы ядра ОС
     2: ("Аппаратный уровень", "#C3DCEC"),
     3: ("Пользовательский уровень", "#DCD0E8"),
+    UNKNOWN_ROW: ("Прочие уровни", "#E5E7EB"),
 }
 
 # Вершины эталона — светло-персиковые с тонкой тёмной обводкой,
@@ -118,13 +153,17 @@ CRIT_COLORS = {
 # Геометрия. Размеры те же, что в общем графе, — страницы стоят рядом
 # и должны выглядеть одинаково.
 COL_W = 300
-V_STEP = 124
+# Шаг по вертикали рассчитан на подпись в две строки под кружком и роль
+# ЦО/ТрО над кружком следующей вершины
+V_STEP = 156
 V_RAD = 30
 MAX_PER_COL = 7
 ROW_GAP = 150
 MARGIN = 90
 WIDE_COLS = 6          # вершин в ряд у горизонтальных уровней
 BAND_H = 54            # высота цветной полосы группы уровней
+NAME_FONT = 21         # кегль подписи под кружком (.name в стилях)
+LABEL_CHARS = int((COL_W - 16) / (NAME_FONT * 0.5))
 
 
 def _esc(text: object) -> str:
@@ -156,18 +195,18 @@ def _layout(graph: ThreatGraph):
     # у большинства узлов нет сеансового и представления, и при жёсткой
     # нумерации прикладной уровень отрывался от транспортного пустотой
     # в три колонки. Стек ЭМВОС на эталоне идёт без разрывов.
-    row0 = sorted((LAYOUT_MAP.get(level, (0, 0))[1], level)
+    row0 = sorted((_place(level)[1], level)
                   for level in by_level
-                  if LAYOUT_MAP.get(level, (0, 0))[0] == 0)
+                  if _place(level)[0] == 0)
     column_of: Dict[GraphLevel, int] = {
         level: index for index, (_col, level) in enumerate(row0)}
 
     # Подсистемы ядра встают под ближайший слева уровень ЭМВОС — так же,
     # как на эталоне драйверы стоят под канальным и сетевым
     taken = set()
-    for original, level in sorted((LAYOUT_MAP.get(level, (0, 0))[1], level)
+    for original, level in sorted((_place(level)[1], level)
                                   for level in by_level
-                                  if LAYOUT_MAP.get(level, (0, 0))[0] == 1):
+                                  if _place(level)[0] == 1):
         left = [lvl for col, lvl in row0 if col <= original]
         anchor = column_of[left[-1]] if left else 0
         while anchor in taken:
@@ -177,7 +216,7 @@ def _layout(graph: ThreatGraph):
 
     rows: Dict[int, List[Tuple[int, GraphLevel]]] = defaultdict(list)
     for level in by_level:
-        row = LAYOUT_MAP.get(level, (0, 0))[0]
+        row = _place(level)[0]
         rows[row].append((column_of.get(level, 0), level))
     for items in rows.values():
         items.sort()
@@ -196,22 +235,27 @@ def _layout(graph: ThreatGraph):
         items = rows[row]
         # Аппаратный и пользовательский уровни идут одной длинной строкой:
         # там бывает по два десятка позиций, и в столбик они не читаются
-        horizontal = all(level in (GraphLevel.HARDWARE, GraphLevel.USER)
-                         for _col, level in items)
+        horizontal = row == UNKNOWN_ROW or all(level in WIDE_LEVELS
+                                               for _col, level in items)
         row_height = 0
         band_top = y - BAND_H - 50
 
         if horizontal:
+            line_offset = 0
             for _col, level in items:
                 vertices = by_level[level]
                 columns = min(len(vertices), WIDE_COLS)
                 spans[level] = (MARGIN, MARGIN + columns * COL_W)
                 for index, vertex in enumerate(vertices):
                     column, line = index % WIDE_COLS, index // WIDE_COLS
-                    positions[vertex.id] = (MARGIN + column * COL_W + COL_W // 2,
-                                            y + line * V_STEP + V_RAD + 12)
+                    positions[vertex.id] = (
+                        MARGIN + column * COL_W + COL_W // 2,
+                        y + (line_offset + line) * V_STEP + V_RAD + 12)
                 lines = -(-len(vertices) // WIDE_COLS)
-                row_height = max(row_height, lines * V_STEP)
+                # Несколько уровней в одном горизонтальном ряду (такое бывает
+                # только в ряду незнакомых уровней) идут друг под другом
+                line_offset += lines
+                row_height = max(row_height, line_offset * V_STEP)
                 width = max(width, MARGIN + columns * COL_W)
         else:
             for col, level in items:
@@ -220,7 +264,7 @@ def _layout(graph: ThreatGraph):
                 per_col = -(-len(vertices) // sub_cols)
                 x = MARGIN + col * COL_W
                 spans[level] = (x, x + sub_cols * COL_W)
-                caption = LEVEL_LABELS.get(level, "").replace("\n", " ")
+                caption = _level_caption(level)
                 # У подсистем ядра подпись стоит внутри сиреневой полосы,
                 # как на эталоне; у стека ЭМВОС — под цветной шапкой группы
                 inside = row >= 1
@@ -383,11 +427,14 @@ def build_node_graph_html(graph: ThreatGraph,
         if assessment is not None:
             stroke = CRIT_COLORS.get(getattr(assessment, "level", ""), stroke)
         label = _clean(vertex.label)
-        short = label if len(label) <= 28 else label[:27] + "…"
+        lines = wrap_label(label, LABEL_CHARS)
+        short = "".join(
+            f'<tspan x="0" dy="{0 if i == 0 else 24}">{_esc(line)}</tspan>'
+            for i, line in enumerate(lines))
 
         item = {
             "l": label,
-            "lv": LEVEL_LABELS.get(vertex.level, "").replace("\n", " "),
+            "lv": _level_caption(vertex.level),
             "r": role or "—",
             "c": _clean(vertex.component_name),
             "d": vertex.description or "",
@@ -402,13 +449,14 @@ def build_node_graph_html(graph: ThreatGraph,
 
         nodes_svg.append(
             f'<g class="v" data-id="{_esc(vertex.id)}" '
+            f'data-name="{_esc(label)}" '
             f'transform="translate({x},{y})">'
             f'<text class="role" y="{-V_RAD - 12}">{_esc(role)}</text>'
             f'<circle r="{V_RAD}" fill="{fill}" stroke="{stroke}" '
             f'stroke-width="{3 if assessment is None else 5}"/>'
             f'<text class="ident" y="{_ident_size(vertex.id) // 2 + 1}" '
             f'font-size="{_ident_size(vertex.id)}">{_esc(vertex.id)}</text>'
-            f'<text class="name" y="{V_RAD + 30}">{_esc(short)}</text>'
+            f'<text class="name" y="{V_RAD + 30}">{short}</text>'
             f'<title>{_esc(vertex.id)} · {_esc(label)}\n{_esc(role)}</title>'
             f'</g>')
     parts.append(f'<g id="nodes">{"".join(nodes_svg)}</g>')
@@ -427,7 +475,7 @@ def build_node_graph_html(graph: ThreatGraph,
         node=_esc(graph.node_name), kind=_esc(graph.node_type),
         stats=_esc(stats), width=width, height=height,
         svg="".join(parts),
-        data=json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+        data=script_json(data), label_width=COL_W - 12)
 
 
 def _neighbours(graph: ThreatGraph) -> Dict[str, List[str]]:
@@ -487,7 +535,9 @@ svg {{ display:block; }}
   stroke-linejoin:round; stroke-linecap:round; }}
 .edge.hi {{ stroke:#DC2626; stroke-width:5; }}
 .ident {{ font-weight:600; text-anchor:middle; fill:var(--ink); }}
-.name {{ font-size:21px; text-anchor:middle; fill:var(--muted); }}
+/* Белая обводка под подписью: стрелки проходят под текстом */
+.name {{ font-size:21px; text-anchor:middle; fill:var(--muted);
+  paint-order:stroke; stroke:#FFFFFF; stroke-width:6px; stroke-linejoin:round; }}
 .v {{ cursor:pointer; }}
 .v:hover circle {{ stroke-width:8; }}
 .v.sel circle {{ stroke:#DC2626 !important; stroke-width:9; }}
@@ -596,6 +646,46 @@ verts.forEach(v=>v.addEventListener('click', ev=>{{ ev.stopPropagation();
 
 document.getElementById('reset').onclick=()=>{{ clearSel();
   info.innerHTML='<dd class="muted">Щёлкните вершину графа</dd>'; }};
+
+/* Подписи под кружками не шире колонки: браузер меряет настоящий шрифт,
+   переносит по словам на две строки, не помещающееся — с «…». Полное
+   имя — во всплывающей подсказке и в панели справа. */
+function fitLabels(){{
+  const limit={label_width}, maxLines=2, NSV='http://www.w3.org/2000/svg';
+  verts.forEach(v=>{{
+    const text=v.querySelector('.name'), full=v.dataset.name||'';
+    let spans=[...text.querySelectorAll('tspan')];
+    if(!spans.length) return;
+    const probe=spans[0];
+    const width=t=>{{ probe.textContent=t; return probe.getComputedTextLength(); }};
+    const words=full.split(/\\s+/).filter(Boolean);
+    const lines=[]; let cur='';
+    for(let i=0; i<words.length; i++){{
+      const cand=cur ? cur+' '+words[i] : words[i];
+      if(width(cand)<=limit){{ cur=cand; continue; }}
+      if(cur) lines.push(cur);
+      cur=words[i];
+      if(lines.length===maxLines-1){{ cur=words.slice(i).join(' '); break; }}
+    }}
+    lines.push(cur);
+    const out=lines.slice(0, maxLines).map(line=>{{
+      if(width(line)<=limit) return line;
+      let t=line;
+      while(t.length>1 && width(t+'…')>limit) t=t.slice(0,-1).trimEnd();
+      return t+'…';
+    }});
+    while(spans.length<out.length){{
+      const t=document.createElementNS(NSV, 'tspan');
+      t.setAttribute('x', '0'); t.setAttribute('dy', '24');
+      text.appendChild(t); spans.push(t);
+    }}
+    spans.forEach((t, i)=>{{
+      if(i<out.length) t.textContent=out[i]; else t.remove(); }});
+  }});
+}}
+fitLabels();
+if(document.fonts && document.fonts.ready)
+  document.fonts.ready.then(fitLabels);
 start();
 </script>
 </body></html>

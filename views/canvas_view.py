@@ -29,6 +29,31 @@ from config.node_config import NODE_COLORS, NODE_TYPE_RUSSIAN, ICON_FILES, RESOU
 from utils.theme import center_window
 
 
+def connectivity_status_label(conn, nodes_by_id: Dict[str, Node]) -> Tuple[str, str]:
+    """Подпись статуса пары в отчёте связности и тег цвета строки.
+
+    «Маршрут» уточняется по транзитным узлам пути: через коммутатор,
+    через маршрутизатор или через Интернет (раньше любой путь с транзитом
+    подписывался «Через маршрутизатор», даже если там только коммутатор).
+    """
+    from models.connectivity_matrix import ConnectivityStatus
+    if conn.status == ConnectivityStatus.ROUTED:
+        transit = [nodes_by_id[n].type for n in conn.path_nodes[1:-1] if n in nodes_by_id]
+        if "Router" in transit:
+            return "Через маршрутизатор", "routed"
+        if "Internet" in transit:
+            return "Через Интернет", "routed"
+        if transit and all(t == "Switch" for t in transit):
+            return "Через коммутатор", "routed"
+        return "Через промежуточные узлы", "routed"
+    return {
+        ConnectivityStatus.DIRECT: ("Прямое соединение", "direct"),
+        ConnectivityStatus.VPN: ("VPN туннель", "vpn"),
+        ConnectivityStatus.BLOCKED: ("Заблокировано", "blocked"),
+        ConnectivityStatus.NONE: ("Нет связи", "none"),
+    }.get(conn.status, ("???", "none"))
+
+
 class CanvasView:
     """Основное представление для отрисовки и управления схемой."""
 
@@ -175,6 +200,20 @@ class CanvasView:
         if weight and weight != "normal":
             return ("Segoe UI", size, weight)
         return ("Segoe UI", size)
+
+    _LINESPACE_CACHE: Dict[tuple, int] = {}
+
+    def _text_linespace(self, font: tuple) -> int:
+        """Высота строки шрифта в пикселях (с кешем — redraw вызывается часто)."""
+        cached = self._LINESPACE_CACHE.get(font)
+        if cached is None:
+            try:
+                import tkinter.font as tkfont
+                cached = int(tkfont.Font(root=self.canvas, font=font).metrics("linespace"))
+            except Exception:      # noqa: BLE001 — нет окна: оценка по размеру шрифта
+                cached = int(round(abs(font[1]) * 1.4)) if len(font) > 1 else 12
+            self._LINESPACE_CACHE[font] = cached
+        return cached
 
     def update_scrollregion(self) -> None:
         """Обновляет область прокрутки холста под текущий зум."""
@@ -484,6 +523,10 @@ class CanvasView:
         )
         self.btn_test_topology = self._make_sidebar_button(
             sec_file, "🧪  Тестовая схема", self.build_test_topology, variant="primary"
+        )
+        self.btn_complex_topology = self._make_sidebar_button(
+            sec_file, "🏢  Сложная тестовая схема", self.build_complex_test_topology,
+            variant="primary"
         )
 
         sec_elem = self._make_collapsible_section(control_frame, "СОЗДАНИЕ", expanded=False)
@@ -874,7 +917,7 @@ class CanvasView:
         legend_frame.pack(fill=tk.X, padx=15, pady=(0, 10))
 
         legend_items = [
-            ("Прямое", "#4CAF50"), ("Маршрут", "#2196F3"),
+            ("Прямое", "#4CAF50"), ("Через узлы (коммутатор, маршрутизатор)", "#2196F3"),
             ("VPN", "#FF9800"), ("Заблокировано", "#F44336"), ("Нет связи", "#CCCCCC")
         ]
         for text, color in legend_items:
@@ -918,21 +961,14 @@ class CanvasView:
         tree.tag_configure("blocked", background="#FFEBEE", foreground="#B71C1C")
         tree.tag_configure("none", background="#FAFAFA", foreground="#999999")
 
-        status_display = {
-            ConnectivityStatus.DIRECT: ("Прямое соединение", "direct"),
-            ConnectivityStatus.ROUTED: ("Через маршрутизатор", "routed"),
-            ConnectivityStatus.VPN: ("VPN туннель", "vpn"),
-            ConnectivityStatus.BLOCKED: ("Заблокировано", "blocked"),
-            ConnectivityStatus.NONE: ("Нет связи", "none"),
-        }
-
         nodes_dict = {n.id: n.name for n in nodes}
+        nodes_by_id = {n.id: n for n in nodes}
 
         # Заполняем данные
         for (src_id, dst_id), conn in matrix.matrix.items():
             src_name = nodes_dict.get(src_id, src_id)
             dst_name = nodes_dict.get(dst_id, dst_id)
-            status_text, tag = status_display.get(conn.status, ("???", "none"))
+            status_text, tag = connectivity_status_label(conn, nodes_by_id)
             reason = conn.reason if conn.reason else "-"
             tree.insert("", tk.END, values=(src_name, dst_name, status_text, reason), tags=(tag,))
 
@@ -1505,7 +1541,7 @@ class CanvasView:
                 messagebox.showerror("Ошибка", "База данных CVE не найдена!")
                 return
         try:
-            SecurityPassportDialog(self.root, node)
+            SecurityPassportDialog(self.root, node, board=self.board)
         except Exception as e:
             messagebox.showerror("Ошибка", f"Не удалось открыть паспорт: {str(e)}")
 
@@ -1513,7 +1549,7 @@ class CanvasView:
         """Открывает окно паттернов атак CAPEC для узла."""
         from dialogs.capec_dialog import CAPECDialog
         try:
-            CAPECDialog(self.root, node)
+            CAPECDialog(self.root, node, board=self.board)
         except Exception as e:
             messagebox.showerror("Ошибка", f"Не удалось открыть CAPEC: {str(e)}")
 
@@ -1525,7 +1561,7 @@ class CanvasView:
         """
         from views.threat_graph_view import show_threat_graph
         try:
-            show_threat_graph(self.root, node)
+            show_threat_graph(self.root, node, board=self.board)
         except Exception as e:
             messagebox.showerror("Ошибка", f"Не удалось открыть граф угроз: {str(e)}")
 
@@ -1539,52 +1575,12 @@ class CanvasView:
                     # Передаём диалогу КОПИЮ данных, чтобы отмена не мутировала оригинал
                     firewall_data = _copy.deepcopy(node.properties["firewall"])
 
-                    class SimpleFirewallManager:
-                        def __init__(self, data):
-                            self.node_id = data.get("node_id", "")
-                            self.rules = []
-                            self.profiles = data.get("profiles", {})
-                            self.firewall_enabled = data.get("firewall_enabled", True)
-                            self.notification_enabled = data.get("notification_enabled", True)
-                            from models.firewall import FirewallRule
-                            for rule_data in data.get("rules", []):
-                                # from_dict поддерживает оба формата (старый и новый)
-                                rule = FirewallRule.from_dict(rule_data)
-                                self.rules.append(rule)
-
-                        def add_rule(self, rule):
-                            self.rules.append(rule)
-
-                        def remove_rule(self, rule_id):
-                            self.rules = [r for r in self.rules if r.id != rule_id]
-
-                        def get_rule(self, rule_id):
-                            for rule in self.rules:
-                                if rule.id == rule_id:
-                                    return rule
-                            return None
-
-                        def move_rule_up(self, rule_id):
-                            for i, rule in enumerate(self.rules):
-                                if rule.id == rule_id and i > 0:
-                                    self.rules[i], self.rules[i - 1] = self.rules[i - 1], self.rules[i]
-                                    return True
-                            return False
-
-                        def move_rule_down(self, rule_id):
-                            for i, rule in enumerate(self.rules):
-                                if rule.id == rule_id and i < len(self.rules) - 1:
-                                    self.rules[i], self.rules[i + 1] = self.rules[i + 1], self.rules[i]
-                                    return True
-                            return False
-
-                        def to_dict(self):
-                            return {"node_id": self.node_id,
-                                    "rules": [r.to_dict() if hasattr(r, 'to_dict') else r.__dict__ for r in self.rules],
-                                    "profiles": self.profiles, "firewall_enabled": self.firewall_enabled,
-                                    "notification_enabled": self.notification_enabled}
-
-                    firewall_manager = SimpleFirewallManager(firewall_data)
+                    # Менеджер правил из модели: читает и старый, и новый формат
+                    # правил, политику по умолчанию и прочие настройки экрана
+                    from models.firewall import FirewallManager
+                    firewall_manager = FirewallManager.from_dict(firewall_data)
+                    firewall_manager.node_id = firewall_manager.node_id or node.id
+                    firewall_manager.firewall_enabled = bool(node.firewall_enabled)
                     had_firewall = True
                 else:
                     from models.firewall import FirewallManager
@@ -1823,15 +1819,24 @@ class CanvasView:
             messagebox.showinfo("Информация", "Сначала выберите узел или зону для удаления.")
 
     def duplicate_node(self, node):
-        """Дублирует узел с той же конфигурацией, но новым ID и именем."""
+        """Дублирует узел с той же конфигурацией, но новым ID и именем.
+
+        Копия получает новые id портов (правила экрана, привязанные к порту,
+        переназначаются на порты копии), свободные IP в тех же подсетях,
+        новые MAC (индивидуальные, локально администрируемые), свободный
+        туннельный адрес VPN. Таблица маршрутизации, ВМ и число физических
+        портов копируются; соединения портов — нет.
+        """
         import copy
+        import re
+        import uuid as _uuid
         from models.node import Node
         from utils.generators import uid
+        from config.presets import assign_free_addresses, free_tunnel_address
 
         # Генерируем новое имя с инкрементом номера
         base_name = node.name
         # Убираем trailing число: "АРМ-Офис" → "АРМ-Офис", "АРМ2" → "АРМ"
-        import re
         m = re.match(r'^(.*?)(\d+)$', base_name)
         if m:
             prefix, num = m.group(1), int(m.group(2))
@@ -1863,36 +1868,76 @@ class CanvasView:
         new_node.properties = copy.deepcopy(node.properties)
         # Убираем кеш паспорта — у нового узла свой
         new_node.properties.pop("security_passport_cache", None)
+
+        # Порты: новые id, соединения сброшены
+        port_id_map = {}
         new_node.ports = copy.deepcopy(node.ports)
-        # Новые port_id, рандомные адреса, сброс соединений
-        import random
         for p in new_node.ports:
-            p["port_id"] = uid()
+            old_id = p.get("port_id", "")
+            new_id = f"{p.get('port_type', 'port')}_{p.get('port_number', 1)}_{_uuid.uuid4().hex[:8]}"
+            port_id_map[old_id] = new_id
+            p["port_id"] = new_id
             p["connected_to"] = None
-            p["connected_to_ap"] = None
-            p.pop("connected_clients", None)
-            p["mac_address"] = ":".join(f"{random.randint(0,255):02X}" for _ in range(6))
-            if p.get("ip_address"):
-                parts = p["ip_address"].rsplit(".", 1)
-                if len(parts) == 2:
-                    p["ip_address"] = f"{parts[0]}.{random.randint(20, 250)}"
+            p["connected_port"] = None
+            if p.get("port_type") == "wifi":
+                p["connected_to_ap"] = None
+                p["connected_clients"] = []
+        # IP — свободные в той же подсети, MAC — новые
+        old_ips = [p.get("ip_address", "") for p in node.ports]
+        no_room = assign_free_addresses(new_node.ports, self.board, force_new_mac=True)
+        ip_map = {old: p.get("ip_address", "") for old, p in zip(old_ips, new_node.ports) if old}
+
+        # Межсетевой экран: правила с интерфейсом — на порты копии
+        fw = new_node.properties.get("firewall")
+        if isinstance(fw, dict):
+            fw["node_id"] = new_node.id
+            for rule in fw.get("rules", []) or []:
+                if isinstance(rule, dict):
+                    rule["id"] = uid()
+                    iface = rule.get("interface")
+                    if iface in port_id_map:
+                        rule["interface"] = port_id_map[iface]
+        new_node.firewall_enabled = node.firewall_enabled
+
+        # Маршруты, ВМ, физические порты сервера виртуализации
+        new_node.routing_table = copy.deepcopy(node.routing_table or [])
+        new_node.virtual_machines = []
+        for vm in node.virtual_machines or []:
+            vm2 = copy.deepcopy(vm)
+            if isinstance(vm2, dict):
+                vm2["vm_id"] = uid()
+            new_node.virtual_machines.append(vm2)
+        new_node.physical_port_count = node.physical_port_count
 
         # VPN
         new_node.vpn_client_enabled = node.vpn_client_enabled
         new_node.vpn_client_server_ip = node.vpn_client_server_ip
         new_node.vpn_client_port = node.vpn_client_port
-        new_node.vpn_client_tunnel_ip = node.vpn_client_tunnel_ip
+        new_node.vpn_client_peer_id = node.vpn_client_peer_id
+        new_node.vpn_client_peer_ip = node.vpn_client_peer_ip
+        new_node.vpn_client_remote_network = node.vpn_client_remote_network
+        new_node.vpn_client_remote_mask = node.vpn_client_remote_mask
         new_node.vpn_client_protocol = node.vpn_client_protocol
+        new_node.vpn_client_tunnel_ip = (
+            free_tunnel_address(node.vpn_client_tunnel_ip, self.board, force=True)
+            if node.vpn_client_tunnel_ip else "")
         new_node.vpn_server_enabled = node.vpn_server_enabled
-        new_node.vpn_server_tunnel_ips = list(node.vpn_server_tunnel_ips)
+        new_node.vpn_server_tunnel_ips = [
+            free_tunnel_address(t, self.board, force=True) for t in (node.vpn_server_tunnel_ips or [])]
+        new_node.vpn_server_clients = []
+        new_node.vpn_server_real_ip = ip_map.get(node.vpn_server_real_ip, node.vpn_server_real_ip)
+        new_node.vpn_server_remote_network = node.vpn_server_remote_network
+        new_node.vpn_server_remote_mask = node.vpn_server_remote_mask
         new_node.vpn_server_port = node.vpn_server_port
         new_node.vpn_server_protocol = node.vpn_server_protocol
 
-        # Фаервол
-        new_node.firewall_enabled = node.firewall_enabled
-
         self.board.add_node(new_node)
         self.redraw()
+        if no_room:
+            messagebox.showinfo(
+                "Дублирование узла",
+                "В подсети не осталось свободных адресов для портов: "
+                + ", ".join(no_room) + ".\nIP этих портов у копии оставлен пустым.")
 
     def clear_all(self):
         if messagebox.askyesno("Очистка всего", "Вы уверены, что хотите удалить все зоны, узлы и соединения?"):
@@ -2085,6 +2130,14 @@ class CanvasView:
             with open(filepath, "r", encoding="utf-8") as f:
                 data = json.load(f)
             self.board.load_from_dict(data)
+            # Кеш паспорта старого формата хранил сырые выборки CVE
+            # (мегабайты на узел) — ужимаем его до отобранных записей
+            try:
+                from database.vuln_lookup import compact_passport_cache
+                for node in self.board.nodes:
+                    compact_passport_cache(node)
+            except Exception as exc:      # noqa: BLE001 — схема важнее кеша
+                print(f"Кеш паспорта не ужат: {exc}")
             self._add_recent(filepath)
             self.selected_node_id = None
             self.selected_zone_id = None
@@ -2212,6 +2265,62 @@ class CanvasView:
         self.selected_zone_id = None
         self.redraw()
 
+    def build_complex_test_topology(self):
+        """Сложная тестовая схема: три ЛВС, ЦОД, ДМЗ, удалённые сотрудники.
+
+        Состав и адресация — в config/complex_scheme.py. Та же схема лежит
+        файлом в папке schemes/ («Сложная тестовая схема (3 ЛВС).json»).
+        """
+        has_content = bool(self.board.nodes) or any(
+            z.zone_type == "tim" for z in self.board.zones)
+        if has_content and not messagebox.askyesno(
+                "Сложная тестовая схема",
+                "На схеме уже есть элементы. Очистить и создать сложную тестовую схему "
+                "(3 ЛВС, ЦОД, ДМЗ, удалённые сотрудники)?"):
+            return
+        self.board.zones.clear()
+        self.board.nodes.clear()
+        self.board.links.clear()
+        self.board.create_free_zone()
+
+        from config.complex_scheme import build_complex_scheme
+        build_complex_scheme(self.board)
+
+        self.selected_node_id = None
+        self.selected_zone_id = None
+        self._zoom_to_fit_board()
+        self.redraw()
+
+    def _zoom_to_fit_board(self) -> None:
+        """Подбирает зум, при котором все зоны и узлы схемы видны целиком."""
+        canvas = getattr(self, "canvas", None)
+        if canvas is None:
+            return
+        right = bottom = 0.0
+        for z in self.board.zones:
+            if z.zone_type == "tim":
+                right = max(right, z.x + z.width)
+                bottom = max(bottom, z.y + z.height)
+        for n in self.board.nodes:
+            right = max(right, n.position[0] + n.size[0])
+            bottom = max(bottom, n.position[1] + n.size[1])
+        if right <= 0 or bottom <= 0:
+            return
+        try:
+            canvas.update_idletasks()
+            width = max(1, canvas.winfo_width())
+            height = max(1, canvas.winfo_height())
+        except Exception:      # noqa: BLE001 — окно ещё не показано
+            return
+        fit = min(width / (right + 10), height / (bottom + 10))
+        level = max([z for z in self.ZOOM_LEVELS if z <= fit] or [self.ZOOM_LEVELS[0]])
+        self._set_zoom(level)
+        try:
+            canvas.xview_moveto(0.0)
+            canvas.yview_moveto(0.0)
+        except Exception:      # noqa: BLE001
+            pass
+
     def get_node_type_russian(self, node_type_en: str) -> str:
         return NODE_TYPE_RUSSIAN.get(node_type_en, node_type_en)
 
@@ -2271,28 +2380,27 @@ class CanvasView:
             base_sub = max(8, min(12, int(round(z.height * 0.035))))
             base_desc = max(7, min(10, int(round(z.height * 0.028))))
 
-            title_y_world = 15 + base_title / 2
-            self.canvas.create_text(
-                (x1 + x2) / 2, y1 + title_y_world * z_scale,
-                text=main_text, fill=text_primary,
-                font=self.font_scaled(base_title, "bold"), anchor="center")
-
+            # Строки заголовка: тип и номер зоны, название, описание.
+            # Расстояние между строками — не меньше высоты самих строк:
+            # при мелком зуме шрифт не уменьшается меньше 6 пт, и строки,
+            # разнесённые только по «мировым» координатам, наезжали друг на друга
+            lines = [(main_text, self.font_scaled(base_title, "bold"), text_primary, base_title)]
             if z.name:
-                sub_y_world = title_y_world + base_title + 4
-                self.canvas.create_text(
-                    (x1 + x2) / 2, y1 + sub_y_world * z_scale,
-                    text=z.name, fill=text_primary,
-                    font=self.font_scaled(base_sub), anchor="center")
-
+                lines.append((z.name, self.font_scaled(base_sub), text_primary, base_sub))
             if z.description:
-                if z.name:
-                    desc_y_world = sub_y_world + base_sub + 4
+                lines.append((z.description, self.font_scaled(base_desc), text_secondary, base_desc))
+            y_center = y1 + (15 + base_title / 2) * z_scale
+            prev_half = None
+            prev_base = None
+            for text, font, fill, base in lines:
+                half = self._text_linespace(font) / 2
+                if prev_half is not None:
+                    y_center += max((prev_base + 4) * z_scale, prev_half + half + 1)
                 else:
-                    desc_y_world = title_y_world + base_title + 4
-                self.canvas.create_text(
-                    (x1 + x2) / 2, y1 + desc_y_world * z_scale,
-                    text=z.description, fill=text_secondary,
-                    font=self.font_scaled(base_desc), anchor="center")
+                    y_center = max(y_center, y1 + 3 + half)
+                self.canvas.create_text((x1 + x2) / 2, y_center, text=text, fill=fill,
+                                        font=font, anchor="center")
+                prev_half, prev_base = half, base
 
         # Рисуем соединения
         # Подсчитываем количество линий на каждой стороне каждого узла для разведения

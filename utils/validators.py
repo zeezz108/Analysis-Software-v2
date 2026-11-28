@@ -16,6 +16,11 @@ def validate_ip(ip: str) -> bool:
     """
     Проверяет корректность IP-адреса (IPv4).
 
+    Проверка строгая: ровно четыре октета из латинских цифр 0–9,
+    без ведущих нулей («192.168.01.1» — ошибка: одни программы читают
+    такую запись как восьмеричную, другие отвергают), без пробелов
+    и перевода строки по краям, каждый октет не больше 255.
+
     Args:
         ip: IP-адрес в виде строки (например, "192.168.1.1")
 
@@ -27,23 +32,33 @@ def validate_ip(ip: str) -> bool:
         True
         >>> validate_ip("256.1.1.1")
         False
+        >>> validate_ip("192.168.01.1")
+        False
         >>> validate_ip("")
         False
     """
-    if not ip:
+    if not ip or not isinstance(ip, str):
         return False
 
-    # Проверяем формат: три точки, четыре числа
-    pattern = r'^(\d{1,3}\.){3}\d{1,3}$'
-    if not re.match(pattern, ip):
+    # fullmatch, а не match с «$»: «$» пропускает перевод строки в конце.
+    # [0-9] вместо \d: \d в Python совпадает и с арабскими, и с другими цифрами Юникода
+    if not _IPV4_RE.fullmatch(ip):
         return False
 
-    # Проверяем диапазон каждого октета
     for octet in ip.split('.'):
+        if len(octet) > 1 and octet[0] == '0':
+            return False  # ведущий ноль
         if int(octet) > 255:
             return False
 
     return True
+
+
+# Шаблоны строгой проверки (только латинские цифры)
+_IPV4_RE = re.compile(r'[0-9]{1,3}(?:\.[0-9]{1,3}){3}')
+_MAC_COLON_DASH_RE = re.compile(r'[0-9A-Fa-f]{2}([:-])(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}')
+_MAC_DOT_RE = re.compile(r'[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}')
+_DIGITS_RE = re.compile(r'[0-9]+')
 
 
 def validate_mac(mac: str) -> bool:
@@ -71,15 +86,11 @@ def validate_mac(mac: str) -> bool:
         >>> validate_mac("invalid")
         False
     """
-    if not mac:
+    if not mac or not isinstance(mac, str):
         return False
 
-    # Формат: 00:11:22:33:44:55 или 00-11-22-33-44-55
-    pattern1 = r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$'
-    # Формат: 0011.2233.4455
-    pattern2 = r'^([0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}$'
-
-    return bool(re.match(pattern1, mac) or re.match(pattern2, mac))
+    # Разделитель во всех шести группах один и тот же: «00:11-22:33-44:55» — ошибка
+    return bool(_MAC_COLON_DASH_RE.fullmatch(mac) or _MAC_DOT_RE.fullmatch(mac))
 
 
 def validate_mask(mask: str) -> bool:
@@ -104,14 +115,41 @@ def validate_mask(mask: str) -> bool:
         >>> validate_mask("abc")
         False
     """
-    if not mask:
+    if not mask or not isinstance(mask, str):
         return False
 
-    try:
-        cidr = int(mask)
-        return 0 <= cidr <= 32
-    except ValueError:
+    # Только латинские цифры, без знака, пробелов и ведущих нулей:
+    # int() принял бы и " 24", и "+24", и "-0", и «٢٤»
+    if not _DIGITS_RE.fullmatch(mask):
         return False
+    if len(mask) > 1 and mask[0] == '0':
+        return False
+    return 0 <= int(mask) <= 32
+
+
+def mask_to_prefix(mask: str):
+    """Переводит маску в длину префикса (0–32).
+
+    Принимает CIDR («24») и десятичную запись («255.255.255.0»).
+    Десятичная маска обязана быть непрерывной: «255.0.255.0» — ошибка.
+
+    Returns:
+        Длину префикса или None, если маска некорректна.
+    """
+    if not isinstance(mask, str):
+        return None
+    if validate_mask(mask):
+        return int(mask)
+    if validate_ip(mask):
+        value = 0
+        for octet in mask.split('.'):
+            value = (value << 8) | int(octet)
+        inverted = (~value) & 0xFFFFFFFF
+        # Непрерывная маска: после единиц идут только нули → инверсия вида 0…01…1
+        if inverted & (inverted + 1):
+            return None
+        return bin(value).count('1')
+    return None
 
 
 def validate_vlan_id(vlan_id: str, vlan_mode: str = "untagged") -> bool:
@@ -200,14 +238,13 @@ def validate_port_number(port: str) -> bool:
     Returns:
         True если порт корректен, иначе False
     """
-    if not port:
+    if not port or not isinstance(port, str):
         return False
 
-    try:
-        port_num = int(port)
-        return 1 <= port_num <= 65535
-    except ValueError:
+    port = port.strip()
+    if not _DIGITS_RE.fullmatch(port):
         return False
+    return 1 <= int(port) <= 65535
 
 
 def validate_port_range(port_range: str) -> bool:
@@ -223,13 +260,13 @@ def validate_port_range(port_range: str) -> bool:
     if not port_range or '-' not in port_range:
         return False
 
-    try:
-        start, end = port_range.split('-')
-        start_num = int(start.strip())
-        end_num = int(end.strip())
-        return 1 <= start_num <= 65535 and 1 <= end_num <= 65535 and start_num <= end_num
-    except ValueError:
+    parts = port_range.split('-')
+    if len(parts) != 2:
         return False
+    start, end = parts[0].strip(), parts[1].strip()
+    if not (validate_port_number(start) and validate_port_number(end)):
+        return False
+    return int(start) <= int(end)
 
 
 def validate_ports_list(ports_str: str) -> bool:
@@ -263,20 +300,31 @@ def validate_cidr_network(network: str) -> bool:
     """
     Проверяет корректность сети в формате CIDR (например, "192.168.1.0/24").
 
+    Маска — число 0–32 или непрерывная десятичная маска
+    ("192.168.1.0/255.255.255.0").
+
     Args:
         network: Сеть в формате IP/маска
 
     Returns:
         True если сеть корректна, иначе False
     """
-    if not network or '/' not in network:
+    if not network or not isinstance(network, str) or network.count('/') != 1:
         return False
 
-    try:
-        ip_part, mask_part = network.split('/')
-        return validate_ip(ip_part) and validate_mask(mask_part)
-    except ValueError:
+    ip_part, mask_part = network.split('/')
+    return validate_ip(ip_part) and mask_to_prefix(mask_part) is not None
+
+
+def validate_address_or_network(value: str, allow_any: bool = True) -> bool:
+    """Проверяет адрес из правила экрана: any, IP-адрес или подсеть."""
+    if not isinstance(value, str):
         return False
+    if allow_any and value.lower() == "any":
+        return True
+    if '/' in value:
+        return validate_cidr_network(value)
+    return validate_ip(value)
 
 
 # Словарь с сообщениями об ошибках для удобства использования в UI

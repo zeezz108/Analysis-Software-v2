@@ -8,44 +8,143 @@
   cve_entries  — CVE-записи (id, описание, CVSS v2/v3/v4, CWE, дата)
   cpe_entries  — уникальные CPE (part, vendor, product, version)
   cve_cpe_map  — связь M:N между CVE и CPE
+
+Две схемы cve_cpe_map
+---------------------
+Старая (импорт до этой версии): только (cve_id, cpe_id). В неё попадали
+и «платформенные» CPE — те, на которых уязвимый продукт лишь работает
+(в NVD у них vulnerable=false): Adobe Flash «на Windows» записывался как
+уязвимость microsoft/windows. Диапазоны версий (versionEndExcluding и др.)
+не сохранялись.
+
+Новая (scripts/import_nvd.py этой версии): ещё флаг vulnerable и четыре
+границы диапазона версий. Схема определяется автоматически: в новой
+берутся только vulnerable=1, в старой платформы отсеиваются эвристикой
+(см. _drop_platform_only).
 """
 
 import os
 import sqlite3
-from typing import List, Dict, Optional
+import threading
+import warnings
+from typing import Dict, List, Optional, Set, Tuple
 
-from utils.cpe_utils import format_cpe_for_display
+from utils.cpe_utils import (RANGE_KEYS, format_cpe_for_display,
+                             product_variants, version_matches)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-class CVEDatabase:
-    """Синглтон для работы с нормализованной CVE базой данных."""
+# Вендоры дистрибутивов Linux: эвристика платформ к ним не применяется
+_DISTRO_VENDORS = {
+    "canonical", "debian", "redhat", "fedoraproject", "suse", "opensuse",
+    "centos", "oracle", "almalinux", "rocky", "amazon", "gentoo", "archlinux",
+    "alpinelinux", "astralinux", "basealt", "red_soft",
+}
 
-    _instance = None
+
+def _severity_key(cve: Dict) -> Tuple:
+    """Порядок «самые опасные и свежие первыми»: CVSS 3.x, затем дата."""
+    score = cve.get("cvss_v3")
+    try:
+        score = float(score) if score is not None else -1.0
+    except (TypeError, ValueError):
+        score = -1.0
+    return (score, cve.get("published") or "")
+
+
+class CVEDatabase:
+    """Синглтон для работы с нормализованной CVE базой данных.
+
+    Один экземпляр на файл базы: CVEDatabase() — база по умолчанию,
+    CVEDatabase(path) — указанная (раньше второй вариант падал TypeError).
+    """
+
+    _instance = None                       # экземпляр базы по умолчанию
+    _instances: Dict[str, "CVEDatabase"] = {}
     _connection = None
 
-    def __new__(cls):
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-        return cls._instance
+    @staticmethod
+    def default_path() -> str:
+        """Путь к базе по умолчанию (с запасным вариантом старого имени)."""
+        path = os.path.join(BASE_DIR, "cve_database_v2.db")
+        if not os.path.exists(path):
+            legacy = os.path.join(BASE_DIR, "cve_database.db")
+            if os.path.exists(legacy):
+                return legacy
+        return path
+
+    def __new__(cls, db_path: Optional[str] = None):
+        key = os.path.normcase(os.path.abspath(db_path or cls.default_path()))
+        instance = cls._instances.get(key)
+        if instance is None:
+            instance = super().__new__(cls)
+            instance._db_path = key
+            cls._instances[key] = instance
+        if db_path is None:
+            cls._instance = instance
+        return instance
 
     def __init__(self, db_path: Optional[str] = None):
         if self._connection is not None:
             return
 
-        if db_path is None:
-            db_path = os.path.join(BASE_DIR, "cve_database_v2.db")
-            if not os.path.exists(db_path):
-                # Fallback на старую БД
-                db_path = os.path.join(BASE_DIR, "cve_database.db")
-
+        db_path = db_path or getattr(self, "_db_path", None) or self.default_path()
         if not os.path.exists(db_path):
             raise FileNotFoundError(f"БД CVE не найдена: {db_path}")
 
         print(f"[CVE] Подключение к: {db_path}")
         self._connection = sqlite3.connect(db_path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
+        self._schema_info = None
+
+    # =================================================================
+    # СХЕМА БАЗЫ
+    # =================================================================
+
+    def _schema(self) -> Dict[str, bool]:
+        """Какие возможности есть у подключённой базы (определяется один раз)."""
+        info = getattr(self, "_schema_info", None)
+        if info is None:
+            cursor = self._connection.cursor()
+            cols = {r[1] for r in cursor.execute("PRAGMA table_info(cve_cpe_map)")}
+            tables = {r[0] for r in cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
+            info = {
+                "vulnerable": "vulnerable" in cols,
+                "ranges": all(k in cols for k in RANGE_KEYS),
+                "display_map": "cpe_display_map" in tables,
+            }
+            self._schema_info = info
+        return info
+
+    @property
+    def has_vulnerable_flag(self) -> bool:
+        """True — база новой схемы: известно, какие CPE уязвимы, а какие платформы."""
+        return self._schema()["vulnerable"]
+
+    def schema_note(self) -> str:
+        """Пояснение для пользователя: насколько точна выборка из этой базы."""
+        if self.has_vulnerable_flag:
+            return ""
+        return ("База CVE старого формата: платформы отсеиваются по признакам, "
+                "диапазоны версий не учитываются. Для точного поиска обновите "
+                "базу: запустите scripts/update_cve_database.py (~5 минут)")
+
+    def lookup_display_name(self, display_name: str) -> Optional[Dict[str, str]]:
+        """CPE по отображаемому имени из таблицы cpe_display_map, если она есть."""
+        if not display_name or not self._schema()["display_map"]:
+            return None
+        try:
+            row = self._connection.execute(
+                "SELECT vendor, product, version FROM cpe_display_map "
+                "WHERE display_name = ?", (display_name,)).fetchone()
+        except sqlite3.Error:
+            return None
+        if not row or not row[0]:
+            return None
+        return {"vendor": (row[0] or "").lower(), "product": (row[1] or "").lower(),
+                "version": (row[2] or "").lower()}
 
     # =================================================================
     # УНИВЕРСАЛЬНЫЙ HELPER ДЛЯ ЗАПРОСОВ К CPE
@@ -566,168 +665,271 @@ class CVEDatabase:
     # давало бы до 190 МБ, если бы подряд попались крупные продукты.
     _CPE_CACHE_ROWS = 60_000
 
-    def get_cves_for_component(self, vendor: str,
-                                product: str = None,
-                                version: str = None) -> List[Dict]:
-        """Ищет CVE для vendor+product+version через JOIN.
+    _CHUNK = 500  # параметров в одном IN (…) — с запасом до предела SQLite
 
-        Возвращает полную выборку по CPE вместе с описанием и датой публикации —
-        отбор нужных уязвимостей выполняется дальше по уровню модели
-        (см. utils/level_filter.py). Раньше здесь стоял `LIMIT 200` без
-        сортировки, из-за чего наверх всегда всплывали записи 1999 года.
+    # Кеш общий для окон, которые ищут в фоновых потоках одновременно
+    _cache_lock = threading.Lock()
 
-        Запрос построен под индекс idx_cpe_vendor_product: vendor сравнивается
-        точно, product — по префиксу. Это в 20-30 раз быстрее, чем `LIKE '%...%'`
-        с обеих сторон, и сохраняет охват (windows → windows_10,
-        windows_server_2019 и т.д.). Если точный vendor ничего не дал,
-        выполняется прежний широкий поиск.
+    def _cache_get(self, key):
+        with self._cache_lock:
+            cache = getattr(self, "_cpe_cache", None)
+            if cache is None:
+                self._cpe_cache = cache = {}
+            return cache.get(key)
 
-        Результат кешируется по ключу (vendor, product, version): десятки
-        протоколов узла отображаются на один и тот же CPE, поэтому тяжёлый
-        запрос выполняется однократно.
-        """
-        key = (vendor.lower(), (product or "").lower(), (version or "").lower())
-        if not hasattr(self, "_cpe_cache"):
-            self._cpe_cache = {}
-        if key in self._cpe_cache:
-            return self._cpe_cache[key]
-
-        cursor = self._connection.cursor()
-
-        select = """
-            SELECT DISTINCT c.cve_id, c.cvss_v2, c.cvss_v3, c.cvss_v4,
-                            c.cwe_id, c.description, c.published
-            FROM cve_entries c
-            JOIN cve_cpe_map m ON c.cve_id = m.cve_id
-            JOIN cpe_entries p ON m.cpe_id = p.id
-        """
-
-        def _rows(where: str, params: list) -> List[Dict]:
-            cursor.execute(select + where, params)
-            return [
-                {
-                    "cve_id": r["cve_id"],
-                    "cvss_v2": r["cvss_v2"],
-                    "cvss_v3": r["cvss_v3"],
-                    "cvss_v4": r["cvss_v4"],
-                    "cwe_id": r["cwe_id"] or "",
-                    "description": r["description"] or "",
-                    "published": r["published"] or "",
-                }
-                for r in cursor.fetchall()
-            ]
-
-        # --- Быстрый путь: точный vendor + префикс product (по индексу) ---
-        where = "WHERE p.vendor = ?"
-        params = [vendor.lower()]
-        if product:
-            where += " AND p.product LIKE ?"
-            params.append(f"{product.lower()}%")
-        if version:
-            where += " AND (p.version LIKE ? OR p.version = '*' OR p.version = '-')"
-            params.append(f"%{version.lower()}%")
-
-        results = _rows(where, params)
-
-        # --- Запасной путь: прежний широкий поиск ---
-        if not results:
-            where = "WHERE p.vendor LIKE ?"
-            params = [f"%{vendor.lower()}%"]
-            if product:
-                where += " AND p.product LIKE ?"
-                params.append(f"%{product.lower()}%")
-            if version:
-                where += " AND (p.version LIKE ? OR p.version = '*' OR p.version = '-')"
-                params.append(f"%{version.lower()}%")
-            results = _rows(where + " LIMIT 2000", params)
-
+    def _cache_put(self, key, rows: List[Dict]) -> None:
         # Вытесняем самые старые выборки, пока кеш не уложится в бюджет.
         # Сама выборка кладётся всегда, даже если она одна больше бюджета:
         # иначе повторный запрос по крупному продукту шёл бы в базу каждый раз.
-        self._cpe_cache[key] = results
-        cached_rows = sum(len(v) for v in self._cpe_cache.values())
-        while cached_rows > self._CPE_CACHE_ROWS and len(self._cpe_cache) > 1:
-            oldest = next(iter(self._cpe_cache))
-            cached_rows -= len(self._cpe_cache.pop(oldest))
+        with self._cache_lock:
+            cache = getattr(self, "_cpe_cache", None)
+            if cache is None:
+                self._cpe_cache = cache = {}
+            cache[key] = rows
+            cached_rows = sum(len(v) for v in cache.values())
+            while cached_rows > self._CPE_CACHE_ROWS and len(cache) > 1:
+                oldest = next(iter(cache))
+                cached_rows -= len(cache.pop(oldest))
+
+    def find_cves(self, vendor: str, product: str,
+                  version: str = "") -> List[Dict]:
+        """Уязвимости продукта по точному CPE — единый поиск для всех окон.
+
+        Что изменилось по сравнению с прежними запросами:
+
+        - product сравнивается точно, а не префиксом: «ios» больше не тянет
+          ios_xe, «windows» — все выпуски Windows подряд. Варианты записи
+          одного продукта в NVD перечислены в cpe_utils.product_variants()
+          (windows_10_21h2 и windows_10 + 21h2, модель_firmware);
+        - версия сравнивается по частям (cpe_utils.version_matches): «-» —
+          только «без версии», «9» не совпадает со «109», диапазоны новой
+          схемы сравниваются семантически;
+        - платформенные CPE не считаются уязвимостью продукта (новая схема —
+          флаг vulnerable, старая — эвристика _drop_platform_only);
+        - результат отсортирован: CVSS 3.x по убыванию, затем свежие первыми.
+          Лимита нет — отбор по уровню модели выполняется дальше
+          (utils/level_filter.py), а прежний LIMIT без ORDER BY отдавал
+          самые старые записи.
+
+        Args:
+            vendor: Вендор CPE (microsoft, cisco, linux…)
+            product: Продукт CPE (windows_10, ios, linux_kernel…). Без него
+                поиск не ведётся: выборка «по всему вендору» бессмысленна
+            version: Версия компонента узла; пустая — версия неизвестна
+
+        Returns:
+            Список словарей cve_id, cvss_v2, cvss_v3, cvss_v4, cwe_id,
+            description, published
+        """
+        v = (vendor or "").strip().lower()
+        p = (product or "").strip().lower()
+        ver = (version or "").strip().lower()
+        if not v or not p or self._connection is None:
+            return []
+
+        key = ("find", v, p, ver)
+        cached = self._cache_get(key)
+        if cached is not None:
+            return cached
+
+        variants: Dict[str, List[Tuple[str, Optional[str]]]] = {}
+        for prod, node_ver, build in product_variants(v, p, ver):
+            variants.setdefault(prod, []).append((node_ver, build))
+
+        schema = self._schema()
+        extra = "".join(f", m.{k}" for k in RANGE_KEYS) if schema["ranges"] else ""
+        placeholders = ",".join("?" * len(variants))
+        # Проход 1 — только CPE: у ядра Linux и Windows на одну CVE приходятся
+        # десятки записей версий, тянуть с каждой описание — сотни мегабайт
+        sql = f"""
+            SELECT m.cve_id, p.part, p.product, p.version{extra}
+            FROM cpe_entries p
+            JOIN cve_cpe_map m ON m.cpe_id = p.id
+            WHERE p.vendor = ? AND p.product IN ({placeholders})
+        """
+        if schema["vulnerable"]:
+            sql += " AND m.vulnerable = 1"
+
+        parts_of: Dict[str, Set[str]] = {}
+        # CVE, у которых искомый продукт записан только без версии («-», «*»)
+        generic_only: Dict[str, bool] = {}
+        # Решение по версии зависит только от CPE и диапазона, а их в выборке
+        # в сотни раз меньше, чем строк: считаем один раз на сочетание
+        decided: Dict[tuple, bool] = {}
+        cursor = self._connection.cursor()
+        cursor.row_factory = None   # кортежи: на сотнях тысяч строк в разы быстрее
+        for row in cursor.execute(sql, [v] + list(variants)):
+            cpe_key = row[2:]
+            ok = decided.get(cpe_key)
+            if ok is None:
+                ranges = dict(zip(RANGE_KEYS, row[4:])) if schema["ranges"] else None
+                ok = decided[cpe_key] = any(
+                    version_matches(node_ver, row[3], ranges, build)
+                    for node_ver, build in variants.get(row[2], ()))
+            if ok:
+                parts = parts_of.get(row[0])
+                if parts is None:
+                    parts_of[row[0]] = {row[1]}
+                elif row[1] not in parts:
+                    parts.add(row[1])
+                generic = row[3] in ("-", "*", "") and not any(row[4:])
+                generic_only[row[0]] = generic_only.get(row[0], True) and generic
+        matched = set(parts_of)
+        cursor = self._connection.cursor()
+
+        # Проход 2 — сами записи CVE для подошедших идентификаторов
+        found: Dict[str, Dict] = {}
+        ids = sorted(matched)
+        for start in range(0, len(ids), self._CHUNK):
+            chunk = ids[start:start + self._CHUNK]
+            cursor.execute(
+                "SELECT cve_id, cvss_v2, cvss_v3, cvss_v4, cwe_id, description, "
+                f"published FROM cve_entries WHERE cve_id IN ({','.join('?' * len(chunk))})",
+                chunk)
+            for row in cursor.fetchall():
+                found[row["cve_id"]] = {
+                    "cve_id": row["cve_id"],
+                    "cvss_v2": row["cvss_v2"],
+                    "cvss_v3": row["cvss_v3"],
+                    "cvss_v4": row["cvss_v4"],
+                    "cwe_id": row["cwe_id"] or "",
+                    "description": row["description"] or "",
+                    "published": row["published"] or "",
+                }
+
+        if not schema["vulnerable"]:
+            self._drop_platform_only(found, parts_of, v, generic_only)
+
+        results = sorted(found.values(), key=_severity_key, reverse=True)
+        self._cache_put(key, results)
         return results
+
+    def _drop_platform_only(self, found: Dict[str, Dict],
+                            parts_of: Dict[str, Set[str]], vendor: str,
+                            generic_only: Optional[Dict[str, bool]] = None) -> None:
+        """Отсеивает CVE, где искомая ОС — лишь платформа (старая схема базы).
+
+        В старой базе не сохранён флаг vulnerable, поэтому «Adobe Flash Player
+        на Windows», «Apache mod_isapi на Windows», «Adobe Reader на Linux»
+        числились уязвимостями самой ОС. Признак платформы: искомый продукт —
+        операционная система (part = 'o'), а среди CPE той же CVE есть
+        приложение (part = 'a') ДРУГОГО вендора — значит, уязвимо оно, а ОС
+        указана как среда выполнения. Так же для linux/linux_kernel.
+
+        Второй признак — ядро Linux с конкретной версией, когда искомая ОС
+        (не Linux) записана только без версии («-»): «ядро Linux 2.6.24»
+        рядом с «microsoft/windows -» — уязвимо ядро, а не Windows. Другие
+        ОС этим признаком не отсеиваются: у CVE ядра Linux рядом почти
+        всегда стоят дистрибутивы с конкретными выпусками (ubuntu 18.04),
+        и это настоящие уязвимости, а не платформы.
+
+        Приложения того же вендора (Internet Explorer у Windows) не трогаются:
+        их отделяет фильтр по уровню модели.
+        """
+        if vendor in _DISTRO_VENDORS:
+            # У дистрибутива «ОС + пакет другого вендора» — это уязвимость
+            # пакета в составе дистрибутива (ubuntu 12.04 + OpenSSL), а не
+            # платформа: такие записи NVD помечает vulnerable=true
+            return
+        candidates = [cve for cve, parts in parts_of.items()
+                      if cve in found and parts == {"o"}]
+        if not candidates:
+            return
+        cursor = self._connection.cursor()
+        for start in range(0, len(candidates), self._CHUNK):
+            chunk = candidates[start:start + self._CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            cursor.execute(f"""
+                SELECT DISTINCT m.cve_id
+                FROM cve_cpe_map m CROSS JOIN cpe_entries p ON p.id = m.cpe_id
+                WHERE m.cve_id IN ({placeholders})
+                  AND p.part = 'a' AND p.vendor != ?
+            """, chunk + [vendor])
+            for (cve_id,) in cursor.fetchall():
+                if vendor == "linux" and "kernel" in (
+                        found.get(cve_id, {}).get("description", "").lower()):
+                    # «In the Linux kernel …» — уязвимо само ядро, а рядом
+                    # NVD часто перечисляет продукты NetApp и т. п. на этом
+                    # ядре; платформой ядро здесь не является
+                    continue
+                found.pop(cve_id, None)
+
+        if vendor == "linux":
+            return
+        generic = [cve for cve in candidates
+                   if cve in found and (generic_only or {}).get(cve)]
+        for start in range(0, len(generic), self._CHUNK):
+            chunk = generic[start:start + self._CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            cursor.execute(f"""
+                SELECT DISTINCT m.cve_id
+                FROM cve_cpe_map m CROSS JOIN cpe_entries p ON p.id = m.cpe_id
+                WHERE m.cve_id IN ({placeholders})
+                  AND p.vendor = 'linux' AND p.product = 'linux_kernel'
+                  AND p.version NOT IN ('-', '*', '')
+            """, chunk)
+            for (cve_id,) in cursor.fetchall():
+                found.pop(cve_id, None)
+
+    def get_cves_for_component(self, vendor: str,
+                                product: str = None,
+                                version: str = None) -> List[Dict]:
+        """Ищет CVE для vendor+product+version — то же, что find_cves().
+
+        Раньше здесь product сравнивался префиксом (ios → ios_xe), версия —
+        подстрокой (LIKE '%9%' ловил 109 и 19), «-» и «*» считались любой
+        версией, а без product шёл поиск по всему вендору (все BIOS Dell
+        для монитора Dell). Теперь без product результат пустой.
+        """
+        if not product:
+            return []
+        return self.find_cves(vendor, product, version or "")
+
+    def get_cves_exact(self, vendor: str, product: str,
+                       version: str = None) -> List[Dict]:
+        """Ищет CVE по точному совпадению CPE — то же, что find_cves().
+
+        Раньше выборка обрезалась LIMIT 500 без ORDER BY, и в паспорт шли
+        самые старые записи (1999–2016 у Windows). Теперь результат полный
+        и отсортирован: CVSS 3.x по убыванию, затем свежие первыми.
+        """
+        return self.find_cves(vendor, product, version or "")
 
     def smart_search_cves(self, component_name: str) -> List[Dict]:
         """Умный поиск CVE: разбивает название компонента на слова,
         ищет совпадения vendor+product в CPE-таблице напрямую.
 
-        Стратегия (от точного к широкому):
-        1. Все слова (>=3 букв) как AND по vendor/product
-        2. Первые 2 значимых слова
-        3. Первое слово как vendor
+        Устарел и не используется: ищет подстрокой по всему вендору.
+        Окна ищут через database.vuln_lookup.lookup_component_vulns().
         """
-        import re as _re
-        # Убираем русские префиксы
-        for pfx in ("Процессор: ", "Видеоконтроллер: ", "Материнская плата: ",
-                     "HDD/SSD: ", "Память: ", "ОС: ", "Приложение: ",
-                     "Мышь: ", "Клавиатура: ", "Принтер: ", "Монитор: "):
-            if component_name.startswith(pfx):
-                component_name = component_name[len(pfx):]
-                break
-
-        # Извлекаем значимые слова (>=3 символов, без цифро-буквенного мусора)
-        words = [w.lower().replace("-", "_") for w in component_name.split()
-                 if len(w) >= 2 and not _re.match(r'^\d+[a-z]*$', w.lower())]
-        if not words:
-            words = [component_name.lower().replace(" ", "_")]
-
-        cursor = self._connection.cursor()
-        base = """
-            SELECT DISTINCT c.cve_id, c.cvss_v2, c.cvss_v3, c.cvss_v4, c.cwe_id
-            FROM cve_entries c
-            JOIN cve_cpe_map m ON c.cve_id = m.cve_id
-            JOIN cpe_entries p ON m.cpe_id = p.id
-            WHERE """
-
-        def _fetch(where, params):
-            cursor.execute(base + where + " LIMIT 200", params)
-            return [{
-                "cve_id": r["cve_id"], "cvss_v2": r["cvss_v2"],
-                "cvss_v3": r["cvss_v3"], "cvss_v4": r["cvss_v4"],
-                "cwe_id": r["cwe_id"] or "",
-            } for r in cursor.fetchall()]
-
-        # Стратегия 1: vendor = слово1, product содержит слово2
-        if len(words) >= 2:
-            results = _fetch(
-                "p.vendor LIKE ? AND p.product LIKE ?",
-                [f"%{words[0]}%", f"%{words[1]}%"]
-            )
-            if results:
-                return results
-
-        # Стратегия 2: product содержит первые 2 слова (через AND)
-        if len(words) >= 2:
-            results = _fetch(
-                "(p.vendor LIKE ? OR p.product LIKE ?) AND p.product LIKE ?",
-                [f"%{words[0]}%", f"%{words[0]}%", f"%{words[1]}%"]
-            )
-            if results:
-                return results
-
-        # Стратегия 3: vendor = первое слово
-        if words:
-            results = _fetch("p.vendor LIKE ?", [f"%{words[0]}%"])
-            if results:
-                return results
-
-        return []
+        from utils.cpe_utils import extract_cpe_components
+        cpe = extract_cpe_components(component_name)
+        return self.find_cves(cpe.get("vendor", ""), cpe.get("product", ""),
+                              cpe.get("version", ""))
 
     def get_cves_by_cpe_mask(self, keyword: str) -> List[Dict]:
-        """Ищет CVE по ключевому слову в vendor или product."""
-        cursor = self._connection.cursor()
-        kw = f"%{keyword.lower()}%"
+        """Ищет CVE по точному совпадению vendor или product.
 
+        Устарел: раньше схема ЭМВОС искала так протоколы — подстрокой
+        LIKE '%arp%' (ловила «sharp», «warp») и LIMIT 100 без сортировки.
+        Протоколы теперь ищутся через database.vuln_lookup по ОС узла.
+        Оставлен для совместимости: сравнение точное, самые опасные первыми.
+        """
+        warnings.warn("get_cves_by_cpe_mask устарел: используйте "
+                      "database.vuln_lookup.lookup_component_vulns",
+                      DeprecationWarning, stacklevel=2)
+        kw = (keyword or "").strip().lower()
+        if not kw:
+            return []
+        cursor = self._connection.cursor()
         cursor.execute("""
-            SELECT DISTINCT c.cve_id, c.cvss_v2, c.cvss_v3, c.cvss_v4, c.cwe_id
+            SELECT DISTINCT c.cve_id, c.cvss_v2, c.cvss_v3, c.cvss_v4, c.cwe_id,
+                            c.description, c.published
             FROM cve_entries c
             JOIN cve_cpe_map m ON c.cve_id = m.cve_id
             JOIN cpe_entries p ON m.cpe_id = p.id
-            WHERE p.vendor LIKE ? OR p.product LIKE ?
+            WHERE p.vendor = ? OR p.product = ?
+            ORDER BY c.cvss_v3 IS NULL, c.cvss_v3 DESC, c.published DESC
             LIMIT 100
         """, [kw, kw])
 
@@ -738,6 +940,8 @@ class CVEDatabase:
                 "cvss_v3": r["cvss_v3"],
                 "cvss_v4": r["cvss_v4"],
                 "cwe_id": r["cwe_id"] or "",
+                "description": r["description"] or "",
+                "published": r["published"] or "",
             }
             for r in cursor.fetchall()
         ]
@@ -917,87 +1121,3 @@ class CVEDatabase:
             result = [v for v in result if search_lower in v.lower()]
 
         return result
-
-    def get_cves_exact(self, vendor: str, product: str,
-                       version: str = None) -> List[Dict]:
-        """Ищет CVE по точному совпадению CPE — универсальный поиск.
-
-        Покрывает все форматы хранения в NVD:
-        - product=core_i7, version=8700k (стандартная схема)
-        - product=core_i7-12700k, version=- (модель целиком в product)
-        - product=b150-a, version=- (материнки, накопители)
-        - product=b150-a_firmware, version=- (прошивки → тоже уязвимости железа)
-        - product=chrome, version=0.2.149.29 (ПО с конкретной версией)
-        - product=chrome, version=* (ПО wildcard)
-        """
-        cursor = self._connection.cursor()
-        v = vendor.lower()
-        p = product.lower()
-        ver = version.lower() if version else ""
-
-        base = """
-            SELECT DISTINCT c.cve_id, c.cvss_v2, c.cvss_v3, c.cvss_v4,
-                            c.cwe_id, c.description, c.published
-            FROM cve_entries c
-            JOIN cve_cpe_map m ON c.cve_id = m.cve_id
-            JOIN cpe_entries p ON m.cpe_id = p.id
-        """
-
-        def _fetch(where, params):
-            cursor.execute(base + where + " LIMIT 500", params)
-            return [{"cve_id": r["cve_id"], "cvss_v2": r["cvss_v2"],
-                     "cvss_v3": r["cvss_v3"], "cvss_v4": r["cvss_v4"],
-                     "cwe_id": r["cwe_id"] or "",
-                     "description": r["description"] or "",
-                     "published": r["published"] or ""}
-                    for r in cursor.fetchall()]
-
-        all_results = []
-        seen = set()
-
-        def _add(results):
-            for r in results:
-                if r["cve_id"] not in seen:
-                    seen.add(r["cve_id"])
-                    all_results.append(r)
-
-        # Собираем все варианты product-names для поиска
-        product_variants = [p]
-
-        if ver:
-            # Варианты с версией в product name
-            product_variants.append(f"{p}-{ver}")     # core_i7-12700k
-            product_variants.append(f"{p}_{ver}")     # core_i7_12700k
-
-        # Для каждого варианта ищем hardware + firmware
-        for prod in product_variants:
-            if ver:
-                # С версией: точная версия + wildcard
-                _add(_fetch(
-                    "WHERE p.vendor = ? AND p.product = ? AND (p.version = ? OR p.version = '*' OR p.version = '-')",
-                    [v, prod, ver]))
-            else:
-                # Без версии: только wildcard
-                _add(_fetch(
-                    "WHERE p.vendor = ? AND p.product = ? AND (p.version = '*' OR p.version = '-')",
-                    [v, prod]))
-
-            # Firmware: product_firmware (ASUS b150-a → b150-a_firmware)
-            fw_prod = f"{prod}_firmware"
-            _add(_fetch(
-                "WHERE p.vendor = ? AND p.product = ? AND (p.version = '*' OR p.version = '-')",
-                [v, fw_prod]))
-
-        return all_results
-
-        cursor.execute(query, params)
-        return [
-            {
-                "cve_id": r["cve_id"],
-                "cvss_v2": r["cvss_v2"],
-                "cvss_v3": r["cvss_v3"],
-                "cvss_v4": r["cvss_v4"],
-                "cwe_id": r["cwe_id"] or "",
-            }
-            for r in cursor.fetchall()
-        ]

@@ -10,6 +10,7 @@ import os
 import tkinter as tk
 from tkinter import ttk, messagebox
 import customtkinter as ctk
+import queue
 import threading
 import time
 import uuid
@@ -25,6 +26,221 @@ from utils.cache import DataCache
 from utils.validators import validate_ip, validate_mac, validate_mask, validate_vlan_id
 from utils.generators import uid, generate_test_ip, generate_test_mac, generate_test_mask
 from config.node_config import NODE_CONFIG, get_node_type_english
+
+
+# ============================================================================
+# СОСТАВ УЗЛА ↔ ВКЛАДКИ ОКНА
+# ============================================================================
+# Состав узла хранится строками «Префикс: Название||vendor|product|version»
+# (properties["hardware"] и ["software"]). Префиксы пресетов (config/presets.py)
+# и вкладок окна (config/node_config.py) не всегда совпадают: у пресета
+# маршрутизатора «Процессор:» и «ОС:», а вкладки маршрутизатора — «Платформа»
+# и «Cisco IOS». Функции ниже раскладывают строки по вкладкам и собирают их
+# обратно, не меняя префиксы строк, которые пользователь не трогал.
+
+_HW_GROUPS = ("hardware_tabs",)
+_SW_GROUPS = ("software_tabs", "hypervisor_tabs", "host_os_tabs", "containerizer_tabs",
+              "guest_os_tabs", "peripheral_tabs")
+
+# Синонимы префиксов: строки одного рода можно показать во вкладке другого
+# префикса того же рода (например, «Процессор» → «Платформа» маршрутизатора)
+_PREFIX_KINDS = {
+    "cpu": {"Процессор", "Платформа", "Аппаратная платформа", "Серверная платформа"},
+    "gpu": {"Видеоконтроллер", "Видеокарта"},
+    "board": {"Материнская плата"},
+    "storage": {"HDD/SSD", "Накопитель", "Диск"},
+    "nic": {"Сетевой адаптер", "Сетевая карта"},
+    "ram": {"ОЗУ", "Оперативная память"},
+    "os": {"ОС", "ОС сервера", "ОС хоста", "ОС маршрутизатора", "ОС коммутатора",
+           "Cisco IOS", "JunOS", "Huawei VRP", "Коммутатор", "Гостевая ОС"},
+    "app": {"Приложение", "Веб-сервер", "СУБД", "СЗИ", "Браузер"},
+    "hypervisor": {"VMware", "Hyper-V", "Proxmox", "KVM", "Citrix", "Гипервизор"},
+    "container": {"Контейнеризатор"},
+}
+
+# Вкладки периферии без префикса в конфиге: окончание var_name → префикс строки
+_PERIPHERAL_PREFIXES = {"mouse": "Мышь", "keyboard": "Клавиатура",
+                        "printer": "Принтер", "monitor": "Монитор"}
+
+
+def _prefix_kind(prefix: str) -> Optional[str]:
+    for kind, names in _PREFIX_KINDS.items():
+        if prefix in names:
+            return kind
+    return None
+
+
+def tab_prefix(tab: Dict[str, Any]) -> str:
+    """Префикс строки состава для вкладки окна."""
+    if tab.get("prefix"):
+        return tab["prefix"]
+    var_name = tab.get("var_name", "")
+    for suffix, prefix in _PERIPHERAL_PREFIXES.items():
+        if var_name.endswith(suffix):
+            return prefix
+    return var_name
+
+
+def node_tabs(node_type_en: str) -> List[Tuple[str, Dict[str, Any]]]:
+    """Вкладки состава узла: [(группа, конфиг вкладки)]."""
+    config = NODE_CONFIG.get(node_type_en, {})
+    result = []
+    for group in _HW_GROUPS + _SW_GROUPS:
+        for tab in config.get(group, []) or []:
+            result.append((group, tab))
+    return result
+
+
+def _split_item(item: str) -> Tuple[str, str]:
+    if not isinstance(item, str) or ":" not in item:
+        return "", ""
+    prefix, value = item.split(":", 1)
+    return prefix.strip(), value.strip()
+
+
+def _cpe_of(value: str) -> Tuple[str, str]:
+    if "||" not in value:
+        return "", ""
+    parts = value.split("||", 1)[1].split("|")
+    vendor = parts[0].strip().lower() if parts else ""
+    product = parts[1].strip().lower() if len(parts) > 1 else ""
+    return vendor, product
+
+
+def _cpe_fits(tab: Dict[str, Any], vendor: str, product: str) -> bool:
+    flt = tab.get("cpe_filter") or {}
+    vendors = [v.lower() for v in flt.get("vendors") or []]
+    if not vendor or (vendors and vendor not in vendors):
+        return False
+    likes = [x.lower() for x in flt.get("product_like") or []]
+    if likes and not any(x in product for x in likes):
+        return False
+    return True
+
+
+def _pick_tab(prefix: str, value: str, tabs: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Вкладка для строки состава: точный префикс → род префикса → CPE."""
+    vendor, product = _cpe_of(value)
+
+    def best(cands):
+        if not cands:
+            return None
+        for tab in cands:
+            if _cpe_fits(tab, vendor, product):
+                return tab
+        return cands[0]
+
+    exact = [t for t in tabs if tab_prefix(t) == prefix]
+    if exact:
+        return best(exact)
+    kind = _prefix_kind(prefix)
+    if kind:
+        same_kind = [t for t in tabs if _prefix_kind(tab_prefix(t)) == kind]
+        if same_kind:
+            return best(same_kind)
+    by_cpe = [t for t in tabs if t.get("cpe_filter") and _cpe_fits(t, vendor, product)]
+    return by_cpe[0] if by_cpe else None
+
+
+def classify_node_items(node_type_en: str, hardware: List[str], software: List[str]):
+    """Раскладывает состав узла по вкладкам окна.
+
+    Returns:
+        (selection, raw): selection[var_name] — значение для вкладки (строка
+        или список для вкладок с множественным выбором), raw[var_name] —
+        исходные строки, попавшие во вкладку (с исходными префиксами).
+        Строки, которым вкладка не нашлась, никуда не попадают и при
+        сохранении остаются как были.
+    """
+    selection: Dict[str, Any] = {}
+    raw: Dict[str, List[str]] = {}
+    tabs = node_tabs(node_type_en)
+    hw_tabs = [t for g, t in tabs if g in _HW_GROUPS]
+    sw_tabs = [t for g, t in tabs if g in _SW_GROUPS]
+    for items, group_tabs in ((hardware or [], hw_tabs), (software or [], sw_tabs)):
+        for item in items:
+            prefix, value = _split_item(item)
+            if not prefix or not value:
+                continue
+            tab = _pick_tab(prefix, value, group_tabs)
+            if tab is None:
+                continue
+            var = tab["var_name"]
+            if tab.get("multiple"):
+                selection.setdefault(var, []).append(value)
+                raw.setdefault(var, []).append(item)
+            elif var not in selection:
+                selection[var] = value
+                raw[var] = [item]
+    return selection, raw
+
+
+def merge_tab_values(node_type_en: str, values: Dict[str, Any], original_hw: List[str],
+                     original_sw: List[str]) -> Tuple[List[str], List[str]]:
+    """Собирает состав узла из значений вкладок.
+
+    values[var_name] — значение вкладки (строка или список); None — вкладку
+    не открывали. Строки, которые пользователь не менял, сохраняются как
+    были — с исходным префиксом и на прежнем месте; строки без вкладки —
+    тоже. Изменённые значения записываются с префиксом вкладки.
+    """
+    tabs = node_tabs(node_type_en)
+    tab_by_var = {t["var_name"]: (g, t) for g, t in tabs}
+    _selection, raw = classify_node_items(node_type_en, original_hw, original_sw)
+    item_var = {}
+    for var, items in raw.items():
+        for item in items:
+            item_var[item] = var
+
+    wanted: Dict[str, List[str]] = {}
+    for var, value in values.items():
+        if value is None or var not in tab_by_var:
+            continue
+        lst = value if isinstance(value, list) else [value]
+        wanted[var] = [v.strip() for v in lst if isinstance(v, str) and v.strip()]
+
+    hw_out: List[str] = []
+    sw_out: List[str] = []
+    kept: Dict[str, List[str]] = {}
+    for items, out in ((original_hw or [], hw_out), (original_sw or [], sw_out)):
+        for item in items:
+            var = item_var.get(item)
+            if var is None or var not in wanted:
+                out.append(item)          # вкладку не открывали или строке вкладки нет
+                continue
+            _prefix, value = _split_item(item)
+            if value in wanted[var] and value not in kept.get(var, []):
+                out.append(item)          # значение не менялось — исходная строка
+                kept.setdefault(var, []).append(value)
+
+    for var, lst in wanted.items():
+        group, tab = tab_by_var[var]
+        out = hw_out if group in _HW_GROUPS else sw_out
+        for value in lst:
+            if value in kept.get(var, []):
+                continue
+            out.append(f"{tab_prefix(tab)}: {value}")
+            kept.setdefault(var, []).append(value)
+    return hw_out, sw_out
+
+
+def _ru_count(n: int, one: str, few: str, many: str) -> str:
+    """«1 модель», «3 модели», «25 моделей»."""
+    n10, n100 = n % 10, n % 100
+    if n10 == 1 and n100 != 11:
+        word = one
+    elif 2 <= n10 <= 4 and not 12 <= n100 <= 14:
+        word = few
+    else:
+        word = many
+    return f"{n} {word}"
+
+
+# Формы слова для подписи под шагом «Модель» / «Продукт»
+_PRODUCT_FORMS = {
+    "модель": ("модель", "модели", "моделей"),
+    "продукт": ("продукт", "продукта", "продуктов"),
+}
 
 
 # ============================================================================
@@ -206,11 +422,14 @@ class NodeCreationDialog:
         self.cache = DataCache()
         self.loading_active = False
 
-        # Для существующих данных
-        self.existing_hardware = {}
-        self.existing_software = {}
+        # Для существующих данных: исходный состав узла (или пресета)
+        # и его раскладка по вкладкам окна
         self.existing_zone_id = None
         self.virtualization_subtype = "hypervisor"
+        self._initial_hw: List[str] = []
+        self._initial_sw: List[str] = []
+        self._initial_selection: Dict[str, Any] = {}
+        self._preset_applied = None
 
         # Подключаемся к БД
         try:
@@ -275,71 +494,30 @@ class NodeCreationDialog:
         self.existing_zone_id = self.existing_node.zone.id
         self.current_ports = [port.copy() for port in self.existing_node.ports]
 
-        # Сохраняем выбранные значения аппаратных компонентов
-        for item in self.existing_node.properties.get("hardware", []):
-            if item.startswith("Процессор:"):
-                self.existing_hardware["processor"] = item.replace("Процессор:", "").strip()
-            elif "Видеоконтроллер" in item or "Видеокарта" in item:
-                self.existing_hardware["gpu"] = item.split(":", 1)[1].strip()
-            elif item.startswith("Материнская плата:"):
-                self.existing_hardware["motherboard"] = item.replace("Материнская плата:", "").strip()
-            elif item.startswith("HDD/SSD:"):
-                self.existing_hardware["hdd"] = item.replace("HDD/SSD:", "").strip()
-            elif item.startswith("Аппаратная платформа:"):
-                self.existing_hardware["router_platform"] = item.replace("Аппаратная платформа:", "").strip()
-            elif item.startswith("Оперативная память:"):
-                self.existing_hardware["server_ram"] = item.replace("Оперативная память:", "").strip()
-            elif item.startswith("Сетевая карта:"):
-                if "server_nics" not in self.existing_hardware:
-                    self.existing_hardware["server_nics"] = []
-                self.existing_hardware["server_nics"].append(item.replace("Сетевая карта:", "").strip())
+        # Состав узла раскладывается по вкладкам окна. Префиксы строк из
+        # пресетов («Процессор:», «ОС:») не обязаны совпадать с префиксами
+        # вкладок («Платформа», «Cisco IOS») — см. classify_node_items
+        self._set_initial_items(self.existing_node.type,
+                                self.existing_node.properties.get("hardware", []),
+                                self.existing_node.properties.get("software", []))
 
-        for item in self.existing_node.properties.get("software", []):
-            if item.startswith("ОС:"):
-                self.existing_software["os"] = item.replace("ОС:", "").strip()
-            elif item.startswith("Гипервизор:"):
-                hypervisor = item.replace("Гипервизор:", "").strip().lower()
-                if "vmware" in hypervisor:
-                    self.existing_software["vmware"] = hypervisor
-                elif "hyper-v" in hypervisor:
-                    self.existing_software["hyperv"] = hypervisor
-                elif "proxmox" in hypervisor:
-                    self.existing_software["proxmox"] = hypervisor
-            elif item.startswith("Приложение:"):
-                if "app_software" not in self.existing_software:
-                    self.existing_software["app_software"] = []
-                self.existing_software["app_software"].append(item.replace("Приложение:", "").strip())
+    def _set_initial_items(self, node_type_en: str, hardware: List[str], software: List[str]):
+        """Запоминает исходный состав узла и раскладывает его по вкладкам."""
+        self._initial_hw = list(hardware or [])
+        self._initial_sw = list(software or [])
+        self._initial_selection, _raw = classify_node_items(node_type_en, self._initial_hw,
+                                                            self._initial_sw)
 
     def get_current_selection_for_tab(self, tab_config):
         """Возвращает текущее выбранное значение для вкладки."""
-        var_name = tab_config["var_name"]
-
+        value = self.__dict__.get("_initial_selection", {}).get(tab_config["var_name"])
         if tab_config.get("multiple", False):
-            if var_name == "server_cpus":
-                return [self.existing_hardware.get("server_cpu", "")] if self.existing_hardware.get(
-                    "server_cpu") else []
-            elif var_name == "server_storage":
-                return [self.existing_hardware.get("server_storage", "")] if self.existing_hardware.get(
-                    "server_storage") else []
-            elif var_name == "server_nics":
-                return self.existing_hardware.get("server_nics", [])
-            elif var_name == "app_software":
-                return self.existing_software.get("app_software", [])
-            return []
-
-        value_map = {
-            "processor": self.existing_hardware.get("processor", ""),
-            "gpu": self.existing_hardware.get("gpu", ""),
-            "motherboard": self.existing_hardware.get("motherboard", ""),
-            "hdd": self.existing_hardware.get("hdd", ""),
-            "server_ram": self.existing_hardware.get("server_ram", ""),
-            "router_platform": self.existing_hardware.get("router_platform", ""),
-            "os": self.existing_software.get("os", ""),
-            "server_os": self.existing_software.get("os", ""),
-            "vmware": self.existing_software.get("vmware", ""),
-            "hyperv": self.existing_software.get("hyperv", ""),
-        }
-        return value_map.get(var_name, "")
+            if isinstance(value, list):
+                return list(value)
+            return [value] if value else []
+        if isinstance(value, list):
+            return value[0] if value else ""
+        return value or ""
 
     def show_loading_screen(self):
         """Показывает экран загрузки (тёмная палитра)."""
@@ -400,13 +578,36 @@ class NodeCreationDialog:
 
     def load_data_async(self):
         """Асинхронная загрузка данных из БД."""
+        # Фоновый поток не трогает виджеты: всё, что надо сделать в окне,
+        # он кладёт в очередь, а главный поток забирает её через after()
+        # (правило Python 3.13: Tk только из главного потока)
+        ui_queue: "queue.Queue" = queue.Queue()
+
+        def post(action):
+            ui_queue.put(action)
+
+        def drain():
+            try:
+                while True:
+                    action = ui_queue.get_nowait()
+                    try:
+                        action()
+                    except Exception:      # noqa: BLE001 — окно могли закрыть
+                        pass
+            except queue.Empty:
+                pass
+            try:
+                if thread.is_alive() or not ui_queue.empty():
+                    self.dialog.after(50, drain)
+            except Exception:      # noqa: BLE001 — окно уже закрыто
+                pass
 
         def load_thread():
             try:
                 if self.cache.is_loaded():
                     # Даже если кэш загружен, нужно заполнить cached_data для текущего типа
                     self._fill_cached_data_for_current_type()
-                    self.dialog.after(0, self.finish_loading)
+                    post(self.finish_loading)
                     return
 
                 # Загружаем данные для ВСЕХ типов узлов (как при создании)
@@ -442,13 +643,17 @@ class NodeCreationDialog:
                             self.cached_data[node_type][tab_config["var_name"]] = items
 
                 self.cache.set_loaded()
-                self.dialog.after(0, self.finish_loading)
+                post(self.finish_loading)
 
             except Exception as e:
-                self.dialog.after(0, lambda: self.show_load_error(str(e)))
+                post(lambda: self.show_load_error(str(e)))
 
         thread = threading.Thread(target=load_thread, daemon=True)
         thread.start()
+        try:
+            self.dialog.after(50, drain)
+        except Exception:      # noqa: BLE001
+            pass
 
     def _fill_cached_data_for_current_type(self):
         """Заполняет cached_data для текущего типа узла из уже загруженного кэша."""
@@ -890,10 +1095,30 @@ class NodeCreationDialog:
             if isinstance(items, list) and items:
                 value = ", ".join(items)
 
+        # Вкладку ещё не открывали — показываем исходный состав узла/пресета
+        if not value and not self._tab_visited(var_name):
+            initial = self.__dict__.get("_initial_selection", {}).get(var_name)
+            items = initial if isinstance(initial, list) else ([initial] if initial else [])
+            if items:
+                value = ", ".join(it.split("||")[0].strip() for it in items)
+
         if value:
             label.configure(text=value, text_color=color("primary"))
         else:
             label.configure(text="не выбрано", text_color=color("text_muted"))
+
+    def _tab_visited(self, var_name: str) -> bool:
+        """Вкладку открывали: создана переменная её значения."""
+        return any(f"{var_name}{suffix}" in self.__dict__
+                   for suffix in ("_var", "_selected_items", "_selected"))
+
+    def _forget_tab_values(self):
+        """Сбрасывает значения открытых вкладок (после загрузки пресета)."""
+        for _group, tab in node_tabs(getattr(self, "current_node_type_key", "") or ""):
+            for suffix in ("_var", "_selected_items", "_selected"):
+                attr = f"{tab['var_name']}{suffix}"
+                if attr in self.__dict__:
+                    delattr(self, attr)
 
     def _update_config_summary(self):
         """Updates all config summary labels."""
@@ -935,12 +1160,14 @@ class NodeCreationDialog:
         self._preset_btn.pack(side=tk.LEFT)
 
     def _on_preset_selected(self, choice: str):
-        """Применяет выбранный пресет: заполняет имя, порты, hardware/software.
+        """Применяет выбранный пресет: имя, порты, состав узла, VPN и экран.
 
-        Сохраняет данные пресета в _preset_applied — они будут использованы
-        в create_node напрямую, минуя вкладки (потому что вкладки не умеют
-        принимать готовые значения извне).
+        Состав пресета раскладывается по вкладкам окна (их можно поправить
+        перед сохранением). IP и MAC, уже занятые на схеме, заменяются
+        свободными. VPN и правила экрана пресета применяются в create_node.
         """
+        import copy
+        from config.presets import assign_free_addresses
         preset = self._presets_data.get(choice)
         if not preset:
             return
@@ -948,18 +1175,22 @@ class NodeCreationDialog:
         # Имя узла
         self.node_name_var.set(preset.get("name", ""))
 
-        # Порты
-        self.current_ports = [p.copy() for p in preset.get("ports", [])]
+        # Порты: свободные на схеме IP (в тех же подсетях) и MAC
+        self.current_ports = copy.deepcopy(preset.get("ports", []))
+        exclude = self.existing_node.id if self.existing_node else None
+        assign_free_addresses(self.current_ports, self.board, exclude_node_id=exclude)
 
-        # Запоминаем данные пресета для create_node
-        self._preset_applied = {
-            "hardware": list(preset.get("hardware", [])),
-            "software": list(preset.get("software", [])),
-        }
+        # Состав узла — во вкладки; VPN и экран — при создании узла
+        self._preset_applied = preset
+        node_type_en = getattr(self, "current_node_type_key", None) or get_node_type_english(
+            self.preselected_type or "АРМ")
+        self._forget_tab_values()
+        self._set_initial_items(node_type_en, preset.get("hardware", []), preset.get("software", []))
 
-        # Обновляем вкладку «Сеть» чтобы показать новые порты
+        # Обновляем вкладки, чтобы показать новые порты и состав
         try:
             self.update_tabs()
+            self._rebuild_config_summary()
         except Exception:
             pass
 
@@ -1228,9 +1459,7 @@ class NodeCreationDialog:
     def _create_tab_widget(self, frame, config):
         """Выбирает виджет: CPE-браузер если есть cpe_filter, иначе старый список."""
         if "cpe_filter" in config:
-            current_value = None
-            if self.is_edit_mode:
-                current_value = self.get_current_selection_for_tab({"var_name": config["var_name"]})
+            current_value = self.get_current_selection_for_tab({"var_name": config["var_name"]})
             self.create_cpe_browser(frame, config, current_value)
         else:
             items = self.cached_data.get(self.current_node_type_key, {}).get(config["var_name"], [])
@@ -1314,6 +1543,9 @@ class NodeCreationDialog:
                             ru_title_not_like=ru_not_titles,
                                       ru_vendors=ru_vendors)
                         vendor_cb.configure(values=new_vendors)
+                        vendor_hint.configure(text=_ru_count(
+                            len(new_vendors), "производитель", "производителя",
+                            "производителей"))
                         _clear_selection()
                         break
 
@@ -1328,14 +1560,13 @@ class NodeCreationDialog:
         # Для multi-select: список выбранных + переменная текущего выбора
         if is_multiple:
             selected_items = []
-            # Загрузить ранее выбранные при редактировании
-            if self.is_edit_mode:
-                existing = self.get_current_selection_for_tab(
-                    {"var_name": var_name, "multiple": True})
-                if isinstance(existing, list):
-                    selected_items.extend(existing)
-                elif existing:
-                    selected_items.append(existing)
+            # Ранее выбранные: при редактировании и после загрузки пресета
+            existing = self.get_current_selection_for_tab(
+                {"var_name": var_name, "multiple": True})
+            if isinstance(existing, list):
+                selected_items.extend(existing)
+            elif existing:
+                selected_items.append(existing)
             var = tk.StringVar()
             setattr(self, f"{var_name}_var", var)
             setattr(self, f"{var_name}_selected_items", selected_items)
@@ -1344,17 +1575,35 @@ class NodeCreationDialog:
             setattr(self, f"{var_name}_var", var)
 
         cpe_state = {"vendor": "", "family_prefix": "", "product": "", "version": ""}
+        # Заголовки шагов: при «шаг не нужен» заголовок сереет и получает пометку
+        step_titles = {}
 
         def _make_step(parent_frame, label_text):
             sf = ctk.CTkFrame(parent_frame, fg_color="transparent")
-            ctk.CTkLabel(sf, text=label_text, font=("Segoe UI", 12, "bold"),
-                          text_color=_tc("text_primary")).pack(anchor=tk.W, pady=(0, 4))
+            title_lbl = ctk.CTkLabel(sf, text=label_text, font=("Segoe UI", 12, "bold"),
+                                     text_color=_tc("text_primary"))
+            title_lbl.pack(anchor=tk.W, pady=(0, 4))
             v = tk.StringVar()
             cb = StyledDropdown(sf, variable=v)
             cb.pack(fill=tk.X)
             cl = ctk.CTkLabel(sf, text="", font=("Segoe UI", 10), text_color=_tc("text_muted"))
             cl.pack(anchor=tk.W, pady=(2, 0))
+            step_titles[id(cb)] = (title_lbl, label_text)
             return sf, v, cb, cl
+
+        def _step_na(cb, cnt, message, hint=""):
+            """Шаг не нужен: в поле серая плашка с причиной, заголовок серый."""
+            title_lbl, text = step_titles[id(cb)]
+            cb.set_unavailable(message)
+            title_lbl.configure(text=f"{text}  —  не требуется", text_color=_tc("text_muted"))
+            cnt.configure(text=hint)
+
+        def _step_ready(cb, cnt, hint=""):
+            """Обычный шаг: поле выбора, подпись под ним (счётчик или подсказка)."""
+            title_lbl, text = step_titles[id(cb)]
+            cb.set_available()
+            title_lbl.configure(text=text, text_color=_tc("text_primary"))
+            cnt.configure(text=hint)
 
         # --- Контейнер шагов ---
         steps_container = ctk.CTkFrame(frame, fg_color="transparent")
@@ -1378,6 +1627,15 @@ class NodeCreationDialog:
             product_f.pack(fill=tk.X, pady=(0, 6))
             version_f, version_var, version_cb, version_cnt = _make_step(steps_container, "3. Версия")
             version_f.pack(fill=tk.X, pady=(0, 6))
+
+        # Что выбрать сначала, чтобы появился список в шаге
+        product_word = "модель" if has_families else "продукт"
+        waiting_hint = {
+            "family": "Сначала выберите производителя",
+            "product": ("Сначала выберите производителя и семейство" if has_families
+                        else "Сначала выберите производителя"),
+            "version": f"Сначала выберите {product_word}",
+        }
 
         # === Нижняя панель ===
         bottom = ctk.CTkFrame(frame, fg_color="transparent")
@@ -1445,7 +1703,8 @@ class NodeCreationDialog:
             ctk.CTkLabel(sel_row, text="Выбрано:", font=("Segoe UI", 12, "bold"),
                           text_color=_tc("text_primary")).pack(side=tk.LEFT, padx=(0, 8))
             selected_label = ctk.CTkLabel(sel_row,
-                                           text=current_value if current_value else "не выбрано",
+                                           text=(current_value.split("||")[0].strip()
+                                                 if current_value else "не выбрано"),
                                            font=("Segoe UI", 12),
                                            text_color="#22C55E" if current_value else _tc("text_muted"))
             selected_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -1460,17 +1719,20 @@ class NodeCreationDialog:
                 step_frame.pack(fill=tk.X, pady=(0, 6))
 
         def _hide_from(level):
-            """Clears values from level onwards (keeps frames visible)."""
+            """Сбрасывает шаги начиная с level (поля остаются на месте)."""
             if level <= 2 and family_var:
                 family_var.set("")
                 if family_cb:
                     family_cb.configure(values=[])
+                    _step_ready(family_cb, family_cnt, waiting_hint["family"])
             if level <= 3:
                 product_var.set("")
                 product_cb.configure(values=[])
+                _step_ready(product_cb, product_cnt, waiting_hint["product"])
             if level <= 4:
                 version_var.set("")
                 version_cb.configure(values=[])
+                _step_ready(version_cb, version_cnt, waiting_hint["version"])
 
         def _clear_selection():
             var.set("")
@@ -1512,10 +1774,37 @@ class NodeCreationDialog:
                                       ru_title_not_like=ru_not_titles,
                                       ru_vendors=ru_vendors)
         vendor_cb.configure(values=vendors)
+        vendor_hint.configure(text=_ru_count(len(vendors), "производитель", "производителя",
+                                             "производителей"))
+        _hide_from(2)
+
+        def _load_products(vendor):
+            """Шаг «Модель/Продукт» без семейств: все продукты производителя."""
+            products = self.db.get_products(vendor, part=part,
+                                             product_like=p_like, product_not_like=p_not_like,
+                                             ru_categories=ru_cats,
+                                             ru_title_like=ru_titles,
+                                             ru_title_not_like=ru_not_titles,
+                                             ru_vendors=ru_vendors)
+            if products:
+                product_cb.configure(values=products)
+                _step_ready(product_cb, product_cnt,
+                            _ru_count(len(products), *_PRODUCT_FORMS[product_word]))
+            else:
+                _step_na(product_cb, product_cnt,
+                         "У этого производителя нет подходящих позиций",
+                         "Выберите другого производителя")
+            _show_step(product_f)
 
         def _on_vendor(*_):
             vendor = vendor_var.get().strip()
             if not vendor:
+                return
+            if vendor not in vendor_cb.values:
+                # Имя ещё набирается (поле фильтрует список по вводу):
+                # производитель не выбран, следующие шаги ждут выбора
+                cpe_state.update({"vendor": "", "family_prefix": "", "product": "", "version": ""})
+                _hide_from(2)
                 return
             cpe_state.update({"vendor": vendor, "family_prefix": "", "product": "", "version": ""})
             if family_var:
@@ -1524,24 +1813,25 @@ class NodeCreationDialog:
             version_var.set("")
             _hide_from(2)
 
-            if has_families and vendor in families_map:
+            fam_data = []
+            if family_cb is not None and has_families and vendor in families_map:
                 fam_list = families_map[vendor]
                 fam_data = self.db.get_product_families(vendor, part=part, family_prefixes=fam_list)
+            if fam_data:
                 display_values = [f"{name} ({cnt})" for name, prefix, cnt in fam_data]
                 self._family_map = {f"{name} ({cnt})": prefix for name, prefix, cnt in fam_data}
                 family_cb.configure(values=display_values)
-                family_cnt.configure(text=f"{len(fam_data)} семейств")
+                _step_ready(family_cb, family_cnt,
+                            _ru_count(len(fam_data), "семейство", "семейства", "семейств"))
                 _show_step(family_f)
             else:
-                products = self.db.get_products(vendor, part=part,
-                                                 product_like=p_like, product_not_like=p_not_like,
-                                                 ru_categories=ru_cats,
-                                                 ru_title_like=ru_titles,
-                                                 ru_title_not_like=ru_not_titles,
-                                      ru_vendors=ru_vendors)
-                product_cb.configure(values=products)
-                product_cnt.configure(text=f"{len(products)} продуктов")
-                _show_step(product_f)
+                if family_cb is not None:
+                    # Модели этого производителя не разбиты на семейства —
+                    # шаг пропускается, список моделей открывается сразу
+                    _step_na(family_cb, family_cnt,
+                             "Нет: модели этого производителя не делятся на семейства",
+                             "Пропустите этот шаг — выберите модель ниже ↓")
+                _load_products(vendor)
 
         def _on_family(*_):
             if not family_var:
@@ -1557,10 +1847,17 @@ class NodeCreationDialog:
             version_var.set("")
             version_cb.configure(values=[])
 
+            _step_ready(version_cb, version_cnt, waiting_hint["version"])
+
             products = self.db.get_products_by_prefix(cpe_state["vendor"], prefix, part=part,
                                                        product_like=p_like, product_not_like=p_not_like)
-            product_cb.configure(values=products)
-            product_cnt.configure(text=f"{len(products)} моделей")
+            if products:
+                product_cb.configure(values=products)
+                _step_ready(product_cb, product_cnt,
+                            _ru_count(len(products), "модель", "модели", "моделей"))
+            else:
+                _step_na(product_cb, product_cnt, "В этом семействе нет моделей",
+                         "Выберите другое семейство")
             _show_step(product_f)
 
         def _on_product(*_):
@@ -1568,12 +1865,28 @@ class NodeCreationDialog:
             vendor = cpe_state["vendor"]
             if not product or not vendor:
                 return
+            if product not in product_cb.values:
+                # Название ещё набирается — выбора нет, версия ждёт
+                cpe_state.update({"product": "", "version": ""})
+                version_var.set("")
+                version_cb.configure(values=[])
+                _step_ready(version_cb, version_cnt, waiting_hint["version"])
+                return
             cpe_state.update({"product": product, "version": ""})
             version_var.set("")
 
             versions = self.db.get_versions(vendor, product)
-            version_cb.configure(values=versions)
-            version_cnt.configure(text=f"{len(versions)} версий")
+            if versions:
+                version_cb.configure(values=versions)
+                _step_ready(version_cb, version_cnt,
+                            _ru_count(len(versions), "версия", "версии", "версий")
+                            + " · если версия неизвестна, шаг можно пропустить")
+            else:
+                source = ("в реестре отечественного ПО" if is_russian_choice(vendor)
+                          else "в базе")
+                _step_na(version_cb, version_cnt,
+                         f"Нет: версии {source} не указаны",
+                         "Выбирать ничего не нужно — компонент уже выбран")
             _update_display()
 
         def _on_version(*_):
@@ -1581,6 +1894,19 @@ class NodeCreationDialog:
             if version:
                 cpe_state["version"] = version
                 _update_display()
+
+        # Поля шагов — для проверки состояния (тесты)
+        if not hasattr(self, "_cpe_steps"):
+            self._cpe_steps = {}
+        self._cpe_steps[var_name] = {
+            "vendor": (vendor_cb, vendor_hint),
+            "family": (family_cb, family_cnt) if family_cb is not None else None,
+            "product": (product_cb, product_cnt),
+            "version": (version_cb, version_cnt),
+            "titles": {k: step_titles[id(cb)][0] for k, cb in (
+                ("vendor", vendor_cb), ("family", family_cb),
+                ("product", product_cb), ("version", version_cb)) if cb is not None},
+        }
 
         vendor_var.trace("w", _on_vendor)
         if family_var:
@@ -1599,7 +1925,7 @@ class NodeCreationDialog:
         ctk.CTkLabel(frame, text=title, font=("Segoe UI", 14, "bold"),
                       text_color=_tc("text_primary")).pack(anchor=tk.W, padx=10, pady=(10, 10))
 
-        if current_value is None and self.is_edit_mode:
+        if current_value is None:
             current_value = self.get_current_selection_for_tab({"var_name": var_name})
 
         var = tk.StringVar(value=current_value if current_value else "")
@@ -1728,11 +2054,9 @@ class NodeCreationDialog:
                       text_color=_tc("text_primary")).pack(anchor=tk.W, padx=10, pady=(10, 10))
 
         # Загружаем текущие выбранные значения
-        current_values = []
-        if self.is_edit_mode:
-            current_values = self.get_current_selection_for_tab({"var_name": var_name, "multiple": True})
-            if isinstance(current_values, str):
-                current_values = [current_values] if current_values else []
+        current_values = self.get_current_selection_for_tab({"var_name": var_name, "multiple": True})
+        if isinstance(current_values, str):
+            current_values = [current_values] if current_values else []
 
         selected_items = list(current_values)
         setattr(self, f"{var_name}_selected", selected_items)
@@ -2351,147 +2675,46 @@ class NodeCreationDialog:
         else:
             node_position = self.board.get_next_free_position(selected_zone)
 
-        # Собираем компоненты
-        properties = {"hardware": [], "software": [], "network": []}
+        # Собираем компоненты из вкладок. Строки, которых пользователь не
+        # касался, сохраняются как были (с исходными префиксами)
+        if self.is_edit_mode and self.existing_node and "_initial_hw" not in self.__dict__:
+            self._set_initial_items(self.existing_node.type,
+                                    self.existing_node.properties.get("hardware", []),
+                                    self.existing_node.properties.get("software", []))
+        hardware_items, software_items = merge_tab_values(
+            node_type_en, self._collect_tab_values(node_type_en),
+            self.__dict__.get("_initial_hw", []), self.__dict__.get("_initial_sw", []))
 
-        # Если применён пресет — берём данные из него напрямую
-        if hasattr(self, '_preset_applied') and self._preset_applied:
-            properties["hardware"] = list(self._preset_applied.get("hardware", []))
-            properties["software"] = list(self._preset_applied.get("software", []))
+        # Прочие ключи properties (правила экрана, тип виртуализации, CPE-маппинг,
+        # кеш паспорта и т. п.) окно не редактирует — переносим их как есть
+        import copy
+        if self.is_edit_mode and self.existing_node:
+            properties = copy.deepcopy(self.existing_node.properties)
+            old_hw = list(self.existing_node.properties.get("hardware", []))
+            old_sw = list(self.existing_node.properties.get("software", []))
+            old_ports = copy.deepcopy(self.existing_node.ports)
         else:
-            # Иначе — собираем из вкладок через _var переменные
-            node_config = NODE_CONFIG.get(node_type_en, {})
-            hardware_items = []
-            software_items = []
-
-            # Белый список префиксов для сбора (чтобы zone_var и прочее не попадало)
-            _skip_prefixes = ("node_", "zone_", "_zone", "connection_",
-                              "new_port", "wifi_config", "preset", "interface_",
-                              "action_", "direction_", "protocol_", "metric_",
-                              "client_", "server_", "notify_", "status_",
-                              "search_", "count_")
-
-            for attr_name in dir(self):
-                if attr_name.endswith('_var'):
-                    if any(attr_name.startswith(p) for p in _skip_prefixes):
-                        continue
-                    var = getattr(self, attr_name, None)
-                    if var is None or not hasattr(var, 'get'):
-                        continue
-                    value = var.get()
-                    if not value or not isinstance(value, str) or not value.strip():
-                        continue
-
-                    # Определяем prefix из конфига если доступен
-                    base = attr_name.replace('_var', '')
-                    saved = False
-
-                    # Ищем prefix в конфиге
-                    for grp in ['hardware_tabs', 'software_tabs', 'peripheral_tabs',
-                                'driver_tabs', 'hypervisor_tabs', 'host_os_tabs',
-                                'containerizer_tabs', 'guest_os_tabs']:
-                        for tc in node_config.get(grp, []):
-                            if tc.get("var_name") == base and tc.get("prefix"):
-                                pfx = tc["prefix"]
-                                if grp in ('hardware_tabs',):
-                                    hardware_items.append(f"{pfx}: {value}")
-                                else:
-                                    software_items.append(f"{pfx}: {value}")
-                                saved = True
-                                break
-                        if saved:
-                            break
-
-                    if not saved:
-                        # Fallback на старую логику
-                        if "processor" in attr_name or "cpu" in attr_name:
-                            hardware_items.append(f"Процессор: {value}")
-                        elif "gpu" in attr_name and "driver" not in attr_name:
-                            hardware_items.append(f"Видеоконтроллер: {value}")
-                        elif "motherboard" in attr_name:
-                            hardware_items.append(f"Материнская плата: {value}")
-                        elif "hdd" in attr_name or "storage" in attr_name:
-                            hardware_items.append(f"HDD/SSD: {value}")
-                        elif "mouse" in attr_name:
-                            software_items.append(f"Мышь: {value}")
-                        elif "keyboard" in attr_name:
-                            software_items.append(f"Клавиатура: {value}")
-                        elif "printer" in attr_name:
-                            software_items.append(f"Принтер: {value}")
-                        elif "monitor" in attr_name:
-                            software_items.append(f"Монитор: {value}")
-                        elif "os" in attr_name:
-                            software_items.append(f"ОС: {value}")
-                        elif "app" in attr_name:
-                            software_items.append(f"Приложение: {value}")
-
-                # Множественный выбор (старый формат _selected)
-                if attr_name.endswith('_selected') and not attr_name.startswith('_'):
-                    selected_list = getattr(self, attr_name, None)
-                    if isinstance(selected_list, list):
-                        for value in selected_list:
-                            if value:
-                                if "app" in attr_name:
-                                    software_items.append(f"Приложение: {value}")
-                                else:
-                                    software_items.append(value)
-
-                # Множественный выбор (CPE-браузер _selected_items)
-                if attr_name.endswith('_selected_items') and not attr_name.startswith('_'):
-                    selected_list = getattr(self, attr_name, None)
-                    if isinstance(selected_list, list):
-                        for value in selected_list:
-                            if not value:
-                                continue
-                            # Определяем prefix по var_name
-                            base = attr_name.replace('_selected_items', '')
-                            if "app" in base or "software" in base:
-                                software_items.append(f"Приложение: {value}")
-                            elif "storage" in base or "hdd" in base:
-                                hardware_items.append(f"HDD/SSD: {value}")
-                            elif "nic" in base or "network" in base:
-                                hardware_items.append(f"Сетевой адаптер: {value}")
-                            elif "cpu" in base or "processor" in base:
-                                hardware_items.append(f"Процессор: {value}")
-                            else:
-                                software_items.append(value)
-
-            # В режиме редактирования: сохраняем данные из вкладок, которые
-            # пользователь НЕ открывал (ленивая загрузка не создала _var атрибуты).
-            # Сравниваем по префиксу "Категория:" — если категория уже есть в
-            # собранных items, она была изменена → не трогаем. Иначе берём оригинал.
-            if self.is_edit_mode and self.existing_node:
-                def _merge_preserved(collected: list, original: list) -> list:
-                    collected_prefixes = set()
-                    for item in collected:
-                        if ":" in item:
-                            collected_prefixes.add(item.split(":", 1)[0].strip())
-                    for item in original:
-                        if not item:
-                            continue
-                        prefix = item.split(":", 1)[0].strip() if ":" in item else ""
-                        if prefix not in collected_prefixes:
-                            collected.append(item)
-                    return collected
-
-                hardware_items = _merge_preserved(
-                    hardware_items,
-                    self.existing_node.properties.get("hardware", [])
-                )
-                software_items = _merge_preserved(
-                    software_items,
-                    self.existing_node.properties.get("software", [])
-                )
-
-            properties["hardware"] = hardware_items
-            properties["software"] = software_items
+            properties = {}
+            old_hw = old_sw = old_ports = None
+        properties["hardware"] = hardware_items
+        properties["software"] = software_items
+        properties.setdefault("network", [])
 
         # Сохраняем CPE-маппинг для точного поиска CVE в паспорте
         if hasattr(self, '_cpe_map') and self._cpe_map:
             properties["cpe_map"] = dict(self._cpe_map)
 
-        # Сбрасываем кеш паспорта при изменении компонентов
-        properties.pop("security_passport_cache", None)
+        # Кеш паспорта сбрасываем, только если состав или порты изменились
+        def ports_signature(ports):
+            if ports is None:
+                return None
+            return [(p.get("port_id"), p.get("port_type"), str(p.get("ip_address") or ""),
+                     str(p.get("subnet_mask") or ""), str(p.get("mac_address") or "").lower(),
+                     str(p.get("vlan_id") or ""), p.get("vlan_mode") or "untagged",
+                     p.get("wifi_role")) for p in ports]
+        if (hardware_items, software_items, ports_signature(self.current_ports)) != \
+                (old_hw, old_sw, ports_signature(old_ports)):
+            properties.pop("security_passport_cache", None)
 
         # Имя узла
         node_name = self.node_name_var.get().strip()
@@ -2517,6 +2740,12 @@ class NodeCreationDialog:
                 position=node_position, properties=properties, ports=self.current_ports
             )
 
+        # VPN и межсетевой экран из пресета (только у нового узла — у
+        # существующего настройки VPN/экрана правятся в своих окнах)
+        if getattr(self, "_preset_applied", None) and not self.is_edit_mode:
+            from config.presets import apply_preset_extras
+            apply_preset_extras(node, self._preset_applied, board=self.board)
+
         # Инициализируем файервол
         if "firewall" not in node.properties:
             node.properties["firewall"] = {
@@ -2527,3 +2756,26 @@ class NodeCreationDialog:
 
         self.result = node
         self.dialog.destroy()
+
+    def _collect_tab_values(self, node_type_en: str) -> Dict[str, Any]:
+        """Значения вкладок состава: строка, список или None (вкладку не открывали)."""
+        values: Dict[str, Any] = {}
+        for _group, tab in node_tabs(node_type_en):
+            var_name = tab["var_name"]
+            var = self.__dict__.get(f"{var_name}_var")
+            current = var.get().strip() if var is not None and hasattr(var, "get") else None
+            if tab.get("multiple"):
+                items = self.__dict__.get(f"{var_name}_selected_items")
+                if items is None:
+                    items = self.__dict__.get(f"{var_name}_selected")
+                if items is None and current is None:
+                    values[var_name] = None
+                    continue
+                lst = list(items or [])
+                # выбрано, но не нажата «Добавить» — тоже считаем выбором
+                if current and current not in lst:
+                    lst.append(current)
+                values[var_name] = lst
+            else:
+                values[var_name] = current
+        return values

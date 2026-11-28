@@ -3,33 +3,203 @@
 
 Содержит класс SecurityPassportDialog для отображения уязвимостей узла
 на основе базы данных CVE.
+
+Уязвимости ищутся единым поиском database.vuln_lookup.lookup_component_vulns
+(тем же, что у графов и «Маршрутов УБИ»), показатель P — через
+is_internet_facing. Для каждой уязвимости показан её собственный V по
+Методике ФСТЭК, у компонента — наибольший V, уровень и срок устранения.
 """
 
+import glob
 import os
+import queue
+import re
 import tkinter as tk
 from tkinter import ttk, messagebox
 import customtkinter as ctk
 import threading
-import time
 from datetime import datetime
 from typing import List, Dict, Any, Optional
+from xml.sax.saxutils import escape as xml_escape
+
 from utils.theme import center_window, sp
 
 from models.node import Node
 from database.cve_db import CVEDatabase
 from database.capec_db import CAPECDatabase
+from database.vuln_lookup import (PASSPORT_CACHE_LIMIT, PASSPORT_CACHE_VERSION,
+                                  VulnLookupResult, compact_cve,
+                                  is_internet_facing, lookup_component_vulns,
+                                  vulnerable_share)
 from utils.cache import DataCache
-from utils.cpe_utils import extract_cpe_components, get_protocol_cpe
+from utils.cpe_utils import cpe_display_name
+
+
+# Компоненты, для которых ведётся поиск уязвимостей. Порты (interface)
+# — точки входа, у них своих CVE нет
+SEARCHED_TYPES = ("protocol", "hardware", "software", "peripheral", "subsystem")
+
+# Колонки таблицы паспорта и PDF
+COLUMNS = ("Идентификатор", "Наименование объекта", "Спецификация",
+           "Реестр", "CWE", "CVE", "БДУ ФСТЭК", "CVSS V3.1", "V",
+           "Уровень (срок)", "CAPEC", "Этап ККА")
+
+_CWE_NUM_RE = re.compile(r"\d{1,5}")
+
+# Эмодзи и прочие пиктограммы: в шрифтах PDF их нет — выходили квадраты
+_PICTOGRAMS_RE = re.compile(
+    "[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D\u2190-\u21FF]")
+
+
+def format_cvss(cve: Dict, record: Optional[Dict] = None) -> str:
+    """Оценка для колонки «CVSS V3.1»: прочерк, если её нет (не «None»).
+
+    Если CVSS 3.x в NVD нет, показывается оценка, по которой считался V,
+    с пометкой источника: «7,8 (БДУ)» или «9,3 (v2)».
+    """
+    def _num(value):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+
+    v3 = _num(cve.get("cvss_v3"))
+    if v3 is not None:
+        return f"{v3:.1f}"
+    if record and _num(record.get("cvss_v3_score")) is not None:
+        return f"{_num(record.get('cvss_v3_score')):.1f} (БДУ)"
+    v4 = _num(cve.get("cvss_v4"))
+    if v4 is not None:
+        return f"{v4:.1f} (v4)"
+    v2 = _num(cve.get("cvss_v2"))
+    if v2 is not None:
+        return f"{v2:.1f} (v2)"
+    return "--"
+
+
+def level_with_deadline(level: str, deadline: str) -> str:
+    """«Средний (до 4 недель)»."""
+    if not level:
+        return "--"
+    return f"{level} ({deadline})" if deadline else level
+
+
+def pdf_text(value: Any) -> str:
+    """Текст ячейки для reportlab Paragraph: без пиктограмм, с экранированием.
+
+    Paragraph разбирает разметку: «R&D <тест>» без экранирования ломало
+    экспорт, а эмодзи «🔍» в шрифте нет и выводились квадратом.
+    """
+    text = "" if value is None else str(value)
+    text = _PICTOGRAMS_RE.sub("", text).strip()
+    return xml_escape(text)
+
+
+def find_pdf_fonts() -> Optional[tuple]:
+    """Ищет TTF-шрифт с кириллицей для PDF: (обычный, полужирный) или None.
+
+    Раньше путь к DejaVuSans был относительным, а к Arial — только для
+    Windows, и на Linux/macOS кириллица выводилась квадратами.
+    """
+    windir = os.environ.get("WINDIR", r"C:\Windows")
+    pairs = [
+        (os.path.join(windir, "Fonts", "segoeui.ttf"),
+         os.path.join(windir, "Fonts", "segoeuib.ttf")),
+        (os.path.join(windir, "Fonts", "arial.ttf"),
+         os.path.join(windir, "Fonts", "arialbd.ttf")),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        ("/usr/share/fonts/dejavu/DejaVuSans.ttf",
+         "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf"),
+        ("/usr/share/fonts/TTF/DejaVuSans.ttf",
+         "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"),
+        ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+         "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+        ("/Library/Fonts/Arial.ttf", "/Library/Fonts/Arial Bold.ttf"),
+        ("/System/Library/Fonts/Supplemental/Arial.ttf",
+         "/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
+    ]
+    try:  # DejaVu, который поставляется с matplotlib, если он установлен
+        import matplotlib
+        base = os.path.join(matplotlib.get_data_path(), "fonts", "ttf")
+        pairs.append((os.path.join(base, "DejaVuSans.ttf"),
+                      os.path.join(base, "DejaVuSans-Bold.ttf")))
+    except Exception:      # noqa: BLE001 — matplotlib не обязателен
+        pass
+    for regular, bold in pairs:
+        if os.path.isfile(regular):
+            return regular, (bold if os.path.isfile(bold) else regular)
+    # Последняя попытка — любой DejaVuSans в системных каталогах шрифтов
+    for pattern in ("/usr/share/fonts/**/DejaVuSans.ttf",
+                    os.path.expanduser("~/.fonts/**/DejaVuSans.ttf")):
+        found = glob.glob(pattern, recursive=True)
+        if found:
+            bold = found[0].replace("DejaVuSans.ttf", "DejaVuSans-Bold.ttf")
+            return found[0], (bold if os.path.isfile(bold) else found[0])
+    return None
+
+
+# Ширина колонок PDF в мм (сумма — 277 мм, полезная ширина альбомного A4)
+PDF_BASE_WIDTHS_MM = (24, 30, 34, 20, 17, 28, 25, 15, 11, 23, 22, 28)
+PDF_TOTAL_MM = 277.0
+_MM = 72.0 / 25.4
+
+
+def pdf_column_widths(rows, font: str, bold: str, size: float, string_width,
+                      base_mm=PDF_BASE_WIDTHS_MM, total_mm=PDF_TOTAL_MM) -> List[float]:
+    """Ширины колонок (в пунктах), при которых слова не рвутся посередине.
+
+    Колонка не уже самого длинного слова своего заголовка и ячеек
+    («Идентификатор», «Уязвимостей:», «конфиденциальности»); недостающее
+    место забирается у колонок, где есть запас. Раньше «Идентификатор»
+    в заголовке переносился по буквам.
+    """
+    pad = 7.0
+    cap = 45 * _MM
+    widths = [w * _MM for w in base_mm]
+    need = []
+    for i, header in enumerate(COLUMNS):
+        longest = max(string_width(word, bold, size) for word in header.split())
+        for tags, values in rows:
+            text = _PICTOGRAMS_RE.sub("", str(values[i] if i < len(values) else ""))
+            face = bold if ("section_header" in tags or "component_header" in tags) else font
+            for word in text.split():
+                longest = max(longest, string_width(word, face, size))
+        need.append(min(cap, longest + pad))
+    widths = [max(w, n) for w, n in zip(widths, need)]
+    total = total_mm * _MM
+    excess = sum(widths) - total
+    if excess > 0:
+        slack = [max(0.0, w - n) for w, n in zip(widths, need)]
+        room = sum(slack)
+        if room > 0:
+            take = min(excess, room)
+            widths = [w - take * s / room for w, s in zip(widths, slack)]
+            excess -= take
+        if excess > 0:  # совсем не помещается — сжимаем всё пропорционально
+            scale = total / sum(widths)
+            widths = [w * scale for w in widths]
+    elif excess < 0:
+        # Свободное место — колонкам с длинным текстом
+        for i in (2, 1, 11):
+            widths[i] += -excess / 3
+    return widths
 
 
 class SecurityPassportDialog:
     """Диалог паспорта безопасности узла."""
 
-    def __init__(self, parent, node: Node):
+    def __init__(self, parent, node: Node, board=None):
         self.parent = parent
         self.node = node
+        self.board = board
         self.loading_active = False
         self.cache = DataCache()
+        self.internet_facing = False
+        self.vulnerable_percent = None
+        self.summary: Dict[str, Any] = {}
+        self._queue: "queue.Queue" = queue.Queue()
 
         try:
             self.db = CVEDatabase()
@@ -65,7 +235,15 @@ class SecurityPassportDialog:
         # grab_set убран — можно открывать несколько окон одновременно
 
         self.show_loading_screen()
-        self.dialog.after(100, self.load_security_data_async)
+        self._safe_after(100, self.load_security_data_async)
+
+    def _safe_after(self, delay: int, func) -> None:
+        """after() в обёртке: окно могли закрыть (Python 3.13 safe)."""
+        try:
+            if self.dialog.winfo_exists():
+                self.dialog.after(delay, func)
+        except Exception:
+            pass
 
     def center_window(self):
         self.dialog.update_idletasks()
@@ -169,8 +347,15 @@ class SecurityPassportDialog:
                     components["drivers"].append(item)
                 else:
                     components["software"].append(item)
-                if item.startswith("ОС:"):
-                    components["os"] = item.replace("ОС:", "").strip()
+
+        # ОС узла — с любым префиксом окна узла («ОС:», «ОС сервера:»,
+        # «Cisco IOS:» …) и без служебной CPE-приписки «||vendor|product|version»:
+        # она попадала в колонку «Спецификация» («TCP для …||…»)
+        try:
+            from database.vuln_lookup import node_software_info
+            components["os"] = node_software_info(self.node).os_display or ""
+        except Exception:      # noqa: BLE001 — без ОС подписи короче
+            components["os"] = ""
 
         # Порты
         for port in self.node.ports:
@@ -200,160 +385,179 @@ class SecurityPassportDialog:
 
         return components
 
-    # Версия формата кеша CVE в properties узла.
-    # 2 — записи содержат description и published: без них не работает отбор
-    # по уровню модели УБИ (utils/level_filter.py). Кеши версии 1, сохранённые
-    # в схемах до этого изменения, пересобираются при первом открытии паспорта.
-    CACHE_VERSION = 2
+    # ------------------------------------------------------------------
+    # Кеш результатов поиска в свойствах узла
+    # ------------------------------------------------------------------
+
+    # Версия формата кеша — общая с database/vuln_lookup.py.
+    # 3 — только отобранные CVE (не больше 10 на строку) и нужные поля;
+    # кеши прежних версий хранили сырые выборки по CPE (до 1000 записей
+    # с описаниями на строку) и собраны старым поиском — они пересобираются.
+    CACHE_VERSION = PASSPORT_CACHE_VERSION
+
+    def _cve_schema_marker(self) -> str:
+        """Схема базы CVE: после переимпорта кеш нужно собрать заново."""
+        try:
+            return "v2" if self.db.has_vulnerable_flag else "old"
+        except Exception:
+            return ""
 
     def _cache_root(self) -> Dict[str, Any]:
-        """Возвращает корень кеша CVE, пересоздавая его при смене формата."""
+        """Возвращает корень кеша, пересоздавая его при смене формата или базы."""
         cache_root = self.node.properties.get("security_passport_cache")
+        marker = self._cve_schema_marker()
         if (not isinstance(cache_root, dict)
-                or cache_root.get("version") != self.CACHE_VERSION):
-            cache_root = {"components": {}, "version": self.CACHE_VERSION}
+                or cache_root.get("version") != self.CACHE_VERSION
+                or cache_root.get("cve_schema") != marker
+                or not isinstance(cache_root.get("components"), dict)):
+            cache_root = {"version": self.CACHE_VERSION, "cve_schema": marker,
+                          "components": {}, "meta": {}}
             self.node.properties["security_passport_cache"] = cache_root
+        if not isinstance(cache_root.get("meta"), dict):
+            cache_root["meta"] = {}
         return cache_root
 
-    def get_all_cves_for_component(self, component_name: str) -> List[Dict]:
-        """Возвращает все CVE для компонента (с кешированием в properties узла).
+    def _bdu_records_for(self, cves: List[Dict]) -> Dict[str, Dict]:
+        """Записи БДУ для CVE из кеша (по CVE и, у отечественных, по номеру БДУ)."""
+        if self.bdu_db is None or not getattr(self.bdu_db, "available", False):
+            return {}
+        records = self.bdu_db.get_many_by_cve(
+            [c.get("cve_id", "") for c in cves if c.get("cve_id", "--") != "--"])
+        bdu_only = [c.get("bdu_id", "") for c in cves
+                    if c.get("bdu_id") and c.get("cve_id", "--") in ("--", "")]
+        if bdu_only and hasattr(self.bdu_db, "get_many_by_bdu_id"):
+            records.update(self.bdu_db.get_many_by_bdu_id(bdu_only))
+        return records
 
-        При первом обращении результат сохраняется в
-        `node.properties["security_passport_cache"]["components"][component_name]`.
-        Последующие открытия паспорта читают готовые данные из кеша.
-        Если компонент отсутствует в узле — его запись вычищается из кеша.
+    def lookup_component(self, comp, level_code: str) -> VulnLookupResult:
+        """Уязвимости компонента — из кеша узла или единым поиском.
+
+        В кеше хранятся только отобранные CVE (не больше
+        PASSPORT_CACHE_LIMIT на строку) и поля из PASSPORT_CACHE_FIELDS.
         """
-        if not component_name or component_name == "—":
-            return []
-
         cache_root = self._cache_root()
-        comp_cache = cache_root.setdefault("components", {})
-        # Фиксируем все ключи, которые мы реально использовали в этой сессии —
-        # по завершении сборки паспорта вычистим устаревшие.
+        comp_cache = cache_root["components"]
+        meta = cache_root["meta"]
+        key = comp.name
         if not hasattr(self, "_cache_used_keys"):
             self._cache_used_keys = set()
-        self._cache_used_keys.add(component_name)
+        self._cache_used_keys.add(key)
 
-        if component_name in comp_cache:
-            cached = comp_cache.get(component_name)
-            if isinstance(cached, list):
-                return cached
-
-        try:
-            # v2.1.3+: точный поиск по CPE через cpe_map (сохранён при создании узла).
-            # cpe_map хранит точные vendor/product/version из CPE-браузера,
-            # без необходимости парсить display-строку обратно.
-            all_cves: List[Dict] = []
-
-            # Убираем CPE-суффикс, лишние пробелы, trailing дефисы
-            clean_name = component_name.split("||")[0].strip().rstrip("- ").strip()
-
-            # 1. Ищем в таблице обратного поиска cpe_display_map (самый точный способ)
-            vendor, product, version = "", "", ""
-            try:
-                cursor = self.db._connection.cursor()
-                cursor.execute(
-                    "SELECT vendor, product, version FROM cpe_display_map WHERE display_name = ?",
-                    (clean_name,))
-                row = cursor.fetchone()
-                if row:
-                    vendor, product, version = row[0], row[1], row[2]
-            except Exception:
-                pass
-
-            # 2. Если в display_map не нашли — пробуем CPE-суффикс
-            if not vendor and "||" in component_name:
-                _, cpe_part = component_name.split("||", 1)
-                parts = cpe_part.split("|")
-                vendor = parts[0] if len(parts) > 0 else ""
-                product = parts[1] if len(parts) > 1 else ""
-                version = parts[2] if len(parts) > 2 else ""
-
-            # 3. Последний fallback — старый парсер
-            if not vendor:
-                cpe_info = extract_cpe_components(clean_name)
-                vendor = cpe_info.get('vendor', '')
-                product = cpe_info.get('product', '')
-                version = cpe_info.get('version', '')
-
-            if vendor and product:
-                cve_list = self.db.get_cves_exact(vendor, product, version)
-                if not cve_list and version:
-                    cve_list = self.db.get_cves_exact(vendor, product)
-                all_cves.extend(cve_list)
-
-            # Убираем дубликаты по cve_id
-            seen_cves = set()
-            unique_cves = []
-            for cve in all_cves:
-                cve_id = cve.get('cve_id', '')
-                if cve_id and cve_id not in seen_cves:
-                    seen_cves.add(cve_id)
-                    unique_cves.append(cve)
-
-            comp_cache[component_name] = unique_cves
-            return unique_cves
-        except Exception as e:
-            print(f"Ошибка поиска CVE для {component_name}: {e}")
-            return []
-
-    def _get_cves_for_protocol(self, protocol_name: str) -> List[Dict]:
-        """Ищет CVE для сетевого протокола через PROTOCOL_CVE_MAP.
-
-        Использует кеш узла как и get_all_cves_for_component.
-        Ключ кеша: 'proto::<name>'
-        """
-        cache_key = f"proto::{protocol_name}"
-        cache_root = self._cache_root()
-        comp_cache = cache_root.setdefault("components", {})
-        if not hasattr(self, "_cache_used_keys"):
-            self._cache_used_keys = set()
-        self._cache_used_keys.add(cache_key)
-
-        if cache_key in comp_cache:
-            cached = comp_cache[cache_key]
-            if isinstance(cached, list):
-                return cached
+        cached = comp_cache.get(key)
+        if isinstance(cached, list) and isinstance(meta.get(key), dict):
+            info = meta[key]
+            cves = [dict(c) for c in cached]
+            return VulnLookupResult(
+                cves=cves, bdu_records=self._bdu_records_for(cves),
+                cpe=info.get("cpe"), source=info.get("source", ""),
+                note=info.get("note", ""), raw_count=info.get("raw_count", 0))
 
         try:
-            cpe = get_protocol_cpe(protocol_name)
-            if not cpe:
-                comp_cache[cache_key] = []
-                return []
-            vendor = cpe["vendor"]
-            product = cpe["product"]
-            cve_list = self.db.get_cves_exact(vendor, product)
-            comp_cache[cache_key] = cve_list
-            return cve_list
-        except Exception as e:
-            print(f"Ошибка поиска CVE для протокола {protocol_name}: {e}")
-            return []
+            # Сама ОС узла ищется как ОС — так же, как в схемах и графах
+            ctype = ("os" if getattr(comp, "category", "") == "os"
+                     else comp.component_type)
+            result = lookup_component_vulns(
+                comp.name, ctype, level_code, self.node,
+                cve_db=self.db, bdu_db=self.bdu_db, limit=PASSPORT_CACHE_LIMIT)
+        except Exception as e:      # noqa: BLE001 — одна строка не валит паспорт
+            print(f"Ошибка поиска CVE для {comp.name}: {e}")
+            return VulnLookupResult(note=f"ошибка поиска: {e}")
+
+        comp_cache[key] = [compact_cve(c) for c in result.cves[:PASSPORT_CACHE_LIMIT]]
+        meta[key] = {"cpe": result.cpe, "source": result.source,
+                     "note": result.note, "raw_count": result.raw_count}
+        return result
 
     def _prune_cache(self) -> None:
         """Удаляет из кеша записи, компоненты которых исчезли из конфигурации."""
         cache_root = self.node.properties.get("security_passport_cache")
         if not isinstance(cache_root, dict):
             return
-        comp_cache = cache_root.get("components")
-        if not isinstance(comp_cache, dict):
-            return
         used = getattr(self, "_cache_used_keys", set())
-        stale = [k for k in comp_cache.keys() if k not in used]
-        for k in stale:
-            comp_cache.pop(k, None)
+        for section in ("components", "meta"):
+            part = cache_root.get(section)
+            if isinstance(part, dict):
+                for k in [k for k in part.keys() if k not in used]:
+                    part.pop(k, None)
+
+    # ------------------------------------------------------------------
+    # Построение паспорта
+    # ------------------------------------------------------------------
+
+    def _names(self, comp, os_label: str, port_info_map: Dict[str, str]):
+        """Колонки «Наименование объекта» и «Спецификация» для компонента."""
+        obj_name = cpe_display_name(comp.name)
+        if comp.component_type == "interface":
+            # Порт: спецификация = MAC/IP
+            port_name = comp.name.split("(")[0].replace("Порт ", "").strip()
+            spec = port_info_map.get(port_name, comp.description)
+        elif comp.component_type == "protocol":
+            spec = f"{comp.name} для {os_label}" if os_label else comp.name
+        elif comp.component_type == "subsystem":
+            spec = f"{comp.description} для {os_label}" if os_label else comp.description
+        elif comp.component_type in ("hardware", "software", "peripheral"):
+            # «Процессор: Intel i7||vendor|product|ver» → «Процессор» и «Intel i7»
+            shown = cpe_display_name(comp.name)
+            if ":" in shown:
+                prefix, model = shown.split(":", 1)
+                obj_name, spec = prefix.strip(), model.strip()
+            else:
+                spec = shown
+        else:
+            spec = comp.description or comp.name
+        return obj_name, spec
+
+    def _registry(self, comp, spec: str, bdu_records: Dict[str, Dict]) -> str:
+        """Колонка «Реестр»: номер реестра Минцифры, ГИСП, «зарубежный»
+        или «нет данных», если проверить не по чему."""
+        if comp.component_type not in ("hardware", "software", "peripheral"):
+            return "--"  # протоколы и подсистемы ОС в реестрах не значатся
+        if ":" not in cpe_display_name(comp.name):
+            return "--"  # «Блок питания», «RTC» — общие узлы, не изделие из свойств
+        # Самый надёжный источник — номер реестра, который БДУ указывает
+        # прямо в наименовании продукта: «РЕД ОС (запись в едином реестре
+        # российских программ №3751)». Номер берётся только из того фрагмента
+        # перечисления, где упомянут сам компонент.
+        if self.bdu_db is not None:
+            for rec in bdu_records.values():
+                num = self.bdu_db.registry_number_for(rec.get("product", ""), spec)
+                if num:
+                    return f"Минцифры №{num}"
+        if self.catalog is None or not getattr(self.catalog, "available", False):
+            return "нет данных"
+        try:
+            return self.catalog.registry_label(title=spec)
+        except Exception:
+            return "нет данных"
+
+    def _capecs_for(self, raw_cwe: str) -> List[Dict]:
+        """CAPEC по всем CWE строки («CWE-79, CWE-89»)."""
+        if not self.capec_db or not raw_cwe or raw_cwe == "--":
+            return []
+        numbers = {int(n) for n in _CWE_NUM_RE.findall(str(raw_cwe))}
+        if not numbers:
+            return []
+        try:
+            return self.capec_db.get_capecs_by_cwe_ids(numbers)[:10]
+        except Exception:
+            return []
 
     def build_dynamic_passport(self, components: Dict) -> List[Dict]:
         """Строит паспорт безопасности по модели ЭМВОС.
 
         Использует NodeDecomposition для генерации всех разделов
-        с правильными индексами и порядком по эталону.
+        с правильными индексами и порядком по эталону. Уязвимости — единым
+        поиском (database/vuln_lookup.py), критичность V — по каждой CVE
+        отдельно, у компонента — наибольшая (models/fstec_criticality.py).
         """
+        from models.fstec_criticality import (assess_component,
+                                              get_criticality_level,
+                                              get_remediation_deadline)
         from models.osi_decomposition import (
             NodeDecomposition, OSILevel, level_code_for)
-        from utils.level_filter import filter_cves_by_level
 
         decomp = NodeDecomposition(self.node)
-        os_label = components.get("os", "") or ""
+        os_label = cpe_display_name(components.get("os", "") or "", strip_prefix=True)
 
         # Порядок разделов по эталону паспорта
         SECTIONS = [
@@ -382,210 +586,160 @@ class SecurityPassportDialog:
             if parts:
                 port_info_map[name] = "; ".join(parts)
 
-        passport_data = []
+        # P — через матрицу связности, если схема известна
+        try:
+            self.internet_facing = is_internet_facing(self.node, self.board)
+        except Exception:      # noqa: BLE001 — без схемы работает запасное правило
+            self.internet_facing = is_internet_facing(self.node)
 
+        # --- Проход 1: поиск уязвимостей всех компонентов ---
+        entries = []
         for level, title in SECTIONS:
-            comps = decomp.get_components_by_level(level)
-            if not comps:
+            for comp in decomp.get_components_by_level(level):
+                obj_name, spec = self._names(comp, os_label, port_info_map)
+                if comp.component_type in SEARCHED_TYPES:
+                    result = self.lookup_component(comp, level_code_for(comp))
+                else:
+                    result = VulnLookupResult()
+                entries.append((title, comp, obj_name, spec, result))
+
+        # --- Показатель L: доля уязвимых среди проверенных компонентов узла ---
+        self.vulnerable_percent = vulnerable_share(e[4] for e in entries)
+
+        # --- Проход 2: оценка и строки паспорта ---
+        passport_data: List[Dict] = []
+        sections: Dict[str, List[Dict]] = {}
+        best = None
+        for title, comp, obj_name, spec, result in entries:
+            cves = result.cves[:PASSPORT_CACHE_LIMIT]
+            records = result.bdu_records or {}
+            assessment = None
+            if cves:
+                assessment = assess_component(
+                    self.node.type, cves, self.internet_facing,
+                    vulnerable_percent=self.vulnerable_percent,
+                    bdu_records=records)
+                if best is None or assessment.V > best[0].V:
+                    best = (assessment, obj_name, spec)
+            per_cve = {(p["cve_id"] if p["cve_id"] not in ("", "--") else p["bdu_id"]): p
+                       for p in (assessment.per_cve if assessment else [])}
+
+            items = sections.setdefault(title, [])
+            items.append({
+                "is_header": True,
+                "identifier": comp.identifier,
+                "component_type": obj_name,
+                "component_name": spec,
+                "spec": "",
+                "registry": self._registry(comp, spec, records),
+                "cves_count": len(cves),
+                "V": assessment.V_display if assessment else "--",
+                "level": (level_with_deadline(assessment.level, assessment.deadline)
+                          if assessment else "--"),
+                "note": result.note,
+                "assessment": assessment,
+            })
+
+            if not cves:
+                items.append({
+                    "is_header": False, "cwe": "--", "cve": "--", "bdu": "--",
+                    "cvss_v3": "--", "V": "--", "level": "--",
+                    "capec": "--", "stage": "--", "is_capec_continuation": False,
+                })
                 continue
 
-            section_items = []
-            for comp in comps:
-                # --- Колонка «Наименование объекта» ---
-                obj_name = comp.name
+            # Внутри компонента — по убыванию собственного V уязвимости
+            def _own_v(row):
+                key = row.get("cve_id") or "--"
+                key = key if key != "--" else row.get("bdu_id", "")
+                return per_cve.get(key, {}).get("V", 0.0)
 
-                # --- Колонка «Спецификация» ---
-                # --- Ключ для поиска CVE ---
-                if comp.component_type == "interface":
-                    # Порт: спецификация = MAC/IP
-                    port_name = comp.name.split("(")[0].replace("Порт ", "").strip()
-                    spec = port_info_map.get(port_name, comp.description)
-                    search_key = comp.name
-                elif comp.component_type == "protocol":
-                    spec = f"{comp.name} для {os_label}" if os_label else comp.name
-                    search_key = comp.name
-                elif comp.component_type == "subsystem":
-                    spec = f"{comp.description} для {os_label}" if os_label else comp.description
-                    search_key = comp.name
-                elif comp.component_type in ("hardware", "software", "peripheral"):
-                    # Разделяем «Процессор: Intel i7||vendor|product|ver»
-                    if ":" in comp.name:
-                        prefix, model = comp.name.split(":", 1)
-                        obj_name = prefix.strip()
-                        search_key = model.strip()
-                        # Для отображения убираем CPE-суффикс и trailing дефисы
-                        spec = search_key.split("||")[0].strip().rstrip("- ").strip()
-                    else:
-                        search_key = comp.name
-                        spec = comp.name.split("||")[0].strip().rstrip("- ").strip()
-                else:
-                    spec = comp.description or comp.name
-                    search_key = comp.name
-
-                # CVE ищем для hardware/software/peripheral и протоколов
-                if comp.component_type in ("hardware", "software", "peripheral"):
-                    all_cves = self.get_all_cves_for_component(search_key)
-                elif comp.component_type == "protocol":
-                    all_cves = self._get_cves_for_protocol(comp.name)
-                else:
-                    all_cves = []
-
-                # Отбор по уровню модели УБИ. Выборка по CPE относится
-                # к продукту целиком (у microsoft/windows это 17 611 записей),
-                # поэтому без второго фильтра в строку «TCP» попадали Samba,
-                # RSHSVC и пустые пароли администратора. Пустой результат
-                # допустим: в эталонном паспорте у многих компонентов прочерк.
-                all_cves = filter_cves_by_level(
-                    all_cves,
-                    level_code=level_code_for(comp),
-                    component_name=comp.name,
-                    limit=10,
-                )
-
-                # Отечественные компоненты часто отсутствуют в NVD: у них нет
-                # CVE, но записи в БДУ ФСТЭК есть — 20 277 записей содержат
-                # номер реестра российских программ прямо в наименовании
-                # продукта. Для таких компонентов ищем в БДУ напрямую.
-                # Фильтр по уровню здесь не применяется: релевантность уже
-                # обеспечена поиском по точному наименованию изделия,
-                # а профили уровней рассчитаны на англоязычные описания NVD.
-                if (not all_cves
-                        and self.bdu_db is not None
-                        and getattr(self.bdu_db, "available", False)
-                        and comp.component_type in ("hardware", "software", "peripheral")
-                        and len(spec) >= 4):
-                    domestic = self.bdu_db.search_by_product(product=spec, limit=40)
-                    domestic.sort(key=lambda r: r["cvss_v3_score"] or 0.0, reverse=True)
-                    all_cves = [{
-                        "cve_id": rec["cve_id"] or "--",
-                        "cvss_v3": rec["cvss_v3_score"],
-                        "cwe_id": rec["cwe_id"],
-                        "description": rec["description"],
-                        "published": rec["publish_date"],
-                        "bdu_id": rec["bdu_id"],
-                    } for rec in domestic[:10]]
-
-                # Записи БДУ ФСТЭК для найденных CVE — одним запросом
-                bdu_map = {}
-                if (self.bdu_db is not None and getattr(self.bdu_db, "available", False)
-                        and all_cves):
-                    bdu_map = self.bdu_db.get_many_by_cve(
-                        [c.get("cve_id", "") for c in all_cves])
-
-                # Вхождение в реестры отечественного ПО (Минцифры, ГИСП).
-                # Пункт 23 Методики отдельно выделяет зарубежные средства
-                # и ПО с открытым кодом, поэтому различие показывается в паспорте.
-                # Протоколы и подсистемы ОС в реестрах не значатся — для них прочерк.
-                registry = "--"
-                if comp.component_type in ("hardware", "software", "peripheral"):
-                    # Самый надёжный источник — номер реестра, который БДУ
-                    # указывает прямо в наименовании продукта:
-                    # «РЕД ОС (запись в едином реестре российских программ №3751)».
-                    # Номер берётся только из того фрагмента перечисления, где
-                    # упомянут сам компонент, иначе процессор AMD унаследует
-                    # номер соседней отечественной ОС из той же записи.
-                    registry_number = next(
-                        (num for num in (
-                            self.bdu_db.registry_number_for(rec.get("product", ""), spec)
-                            for rec in bdu_map.values()) if num),
-                        "") if self.bdu_db is not None else ""
-                    if registry_number:
-                        registry = f"Минцифры №{registry_number}"
-                    elif self.catalog is not None:
-                        try:
-                            registry = self.catalog.registry_label(title=spec)
-                        except Exception:
-                            registry = "--"
-
-                section_items.append({
-                    "is_header": True,
-                    "identifier": comp.identifier,
-                    "component_type": obj_name,
-                    "component_name": spec,
-                    "spec": "",
-                    "registry": registry,
-                    "cves_count": len(all_cves)
+            for cve_data in sorted(cves, key=_own_v, reverse=True):
+                cve_id = cve_data.get("cve_id") or "--"
+                record = records.get(cve_id) or records.get(cve_data.get("bdu_id", ""))
+                bdu_id = cve_data.get("bdu_id") or (record or {}).get("bdu_id") or "--"
+                own = per_cve.get(cve_id if cve_id != "--" else bdu_id)
+                own_v = (f"{own['V']:.2f}".replace(".", ",") if own else "--")
+                own_level = (level_with_deadline(
+                    get_criticality_level(own["V"]),
+                    get_remediation_deadline(own["V"])) if own else "--")
+                raw_cwe = cve_data.get("cwe_id") or "--"
+                capecs = self._capecs_for(raw_cwe)
+                first = capecs[0] if capecs else None
+                items.append({
+                    "is_header": False,
+                    "cwe": raw_cwe,
+                    "cve": cve_id,
+                    "bdu": bdu_id,
+                    "cvss_v3": format_cvss(cve_data, record),
+                    "V": own_v,
+                    "level": own_level,
+                    "capec": f"CAPEC-{first['capec_id']}" if first else "--",
+                    "stage": (self.capec_db.get_bdu_stage(first["capec_id"])
+                              if first else "--"),
+                    "is_capec_continuation": False,
                 })
-
-                def _bdu_id(cve_row: Dict) -> str:
-                    """Идентификатор БДУ для строки или прочерк, если записи нет."""
-                    if cve_row.get("bdu_id"):
-                        return cve_row["bdu_id"]
-                    record = bdu_map.get(cve_row.get("cve_id", ""))
-                    return record["bdu_id"] if record else "--"
-
-                if all_cves:
-                    for cve_data in all_cves[:10]:
-                        raw_cwe = cve_data.get('cwe_id', '--')
-                        capecs = []
-                        if raw_cwe and raw_cwe != '--':
-                            try:
-                                cwe_num = int(raw_cwe.replace("CWE-", "").strip())
-                                capecs = (self.capec_db.get_capecs_by_cwe_ids({cwe_num}) if self.capec_db else [])[:10]
-                            except (ValueError, AttributeError):
-                                pass
-
-                        if capecs:
-                            # Первая строка — с CWE/CVE/CVSS + первый CAPEC
-                            section_items.append({
-                                "is_header": False,
-                                "cwe": raw_cwe,
-                                "cve": cve_data.get('cve_id', '--'),
-                                "bdu": _bdu_id(cve_data),
-                                "cvss_v3": cve_data.get('cvss_v3', '--'),
-                                "capec": f"CAPEC-{capecs[0]['capec_id']}",
-                                "stage": self.capec_db.get_bdu_stage(capecs[0]['capec_id']),
-                                "is_capec_continuation": False,
-                            })
-                            # Остальные CAPEC — отдельные строки без повтора CWE/CVE/CVSS
-                            for cap in capecs[1:]:
-                                section_items.append({
-                                    "is_header": False,
-                                    "cwe": "",
-                                    "cve": "",
-                                    "bdu": "",
-                                    "cvss_v3": "",
-                                    "capec": f"CAPEC-{cap['capec_id']}",
-                                    "stage": self.capec_db.get_bdu_stage(cap['capec_id']),
-                                    "is_capec_continuation": True,
-                                })
-                        else:
-                            section_items.append({
-                                "is_header": False,
-                                "cwe": raw_cwe,
-                                "cve": cve_data.get('cve_id', '--'),
-                                "bdu": _bdu_id(cve_data),
-                                "cvss_v3": cve_data.get('cvss_v3', '--'),
-                                "capec": "--", "stage": "--",
-                                "is_capec_continuation": False,
-                            })
-                else:
-                    section_items.append({
-                        "is_header": False, "cwe": "--", "cve": "--",
-                        "bdu": "--", "cvss_v3": "--", "capec": "--", "stage": "--",
-                        "is_capec_continuation": False,
+                # Остальные CAPEC — отдельные строки без повтора CWE/CVE/CVSS
+                for cap in capecs[1:]:
+                    items.append({
+                        "is_header": False, "cwe": "", "cve": "", "bdu": "",
+                        "cvss_v3": "", "V": "", "level": "",
+                        "capec": f"CAPEC-{cap['capec_id']}",
+                        "stage": self.capec_db.get_bdu_stage(cap["capec_id"]),
+                        "is_capec_continuation": True,
                     })
 
-            if section_items:
-                passport_data.append({
-                    "title": title,
-                    "items": section_items
-                })
+        for _, title in SECTIONS:
+            if sections.get(title):
+                passport_data.append({"title": title, "items": sections[title]})
 
+        # Итог по узлу — самая критичная уязвимость
+        self.summary = {}
+        if best is not None:
+            assessment, obj_name, spec = best
+            self.summary = {
+                "V": assessment.V_display,
+                "level": assessment.level,
+                "deadline": assessment.deadline,
+                "cve_id": assessment.cve_id,
+                "component": f"{obj_name}: {spec}" if spec and spec != obj_name else obj_name,
+                "cvss_fallback": assessment.cvss_fallback,
+            }
         return passport_data
 
+    @staticmethod
+    def count_vulnerabilities(passport_data: List[Dict]) -> int:
+        """Число уникальных уязвимостей паспорта.
+
+        Раньше считались строки: одна CVE в двух строках (TCP и UDP)
+        давала 2. Уязвимость без CVE (отечественное изделие) считается
+        по номеру БДУ.
+        """
+        found = set()
+        for section in passport_data:
+            for item in section["items"]:
+                if item.get("is_header") or item.get("is_capec_continuation"):
+                    continue
+                key = item.get("cve", "--")
+                if key in ("--", ""):
+                    key = item.get("bdu", "--")
+                if key not in ("--", ""):
+                    found.add(key)
+        return len(found)
+
     def load_security_data_async(self):
-        """Асинхронная загрузка данных об уязвимостях."""
+        """Асинхронная загрузка данных об уязвимостях.
+
+        Фоновый поток не трогает виджеты: всё, что нужно показать, он кладёт
+        в очередь, а окно забирает её через after() (Python 3.13 safe).
+        """
+        q = self._queue
 
         def load_thread():
             try:
-                self.dialog.after(0, lambda: self.status_label.configure(text="Сбор компонентов узла..."))
-                self.dialog.after(0, lambda: self.progress.set(0.1))
-
+                q.put(("status", "Сбор компонентов узла...", 0.1))
                 components = self.get_node_components()
-
-                self.dialog.after(0, lambda: self.progress.set(0.3))
-                self.dialog.after(0, lambda: self.status_label.configure(text="Поиск уязвимостей в базе CVE..."))
+                q.put(("status", "Поиск уязвимостей в базе CVE...", 0.3))
 
                 # Сбрасываем список «использованных» ключей для этого запуска
                 self._cache_used_keys = set()
@@ -593,32 +747,35 @@ class SecurityPassportDialog:
                 # Вычищаем из кеша устаревшие компоненты (которых больше нет)
                 self._prune_cache()
 
-                total_vulnerabilities = 0
-                for section in passport_data:
-                    for item in section["items"]:
-                        if not item.get("is_header") and item.get('cve', '--') != '--':
-                            total_vulnerabilities += 1
+                q.put(("status", "Формирование отчета...", 0.9))
+                q.put(("done", self.count_vulnerabilities(passport_data), passport_data))
+            except Exception as e:      # noqa: BLE001 — показываем пользователю
+                q.put(("error", str(e)))
 
-                def _safe_after(func):
+        threading.Thread(target=load_thread, daemon=True).start()
+        self._poll_queue()
+
+    def _poll_queue(self):
+        """Забирает сообщения фонового потока."""
+        try:
+            while True:
+                message = self._queue.get_nowait()
+                kind = message[0]
+                if kind == "status":
                     try:
-                        if self.dialog.winfo_exists():
-                            self.dialog.after(0, func)
+                        self.status_label.configure(text=message[1])
+                        self.progress.set(message[2])
                     except Exception:
                         pass
-
-                _safe_after(lambda: self.progress.set(0.9))
-                _safe_after(lambda: self.status_label.configure(text="Формирование отчета..."))
-                _safe_after(lambda: self.finish_loading(total_vulnerabilities, passport_data))
-
-            except Exception as e:
-                try:
-                    if self.dialog.winfo_exists():
-                        self.dialog.after(0, lambda: self.show_load_error(str(e)))
-                except Exception:
-                    pass
-
-        thread = threading.Thread(target=load_thread, daemon=True)
-        thread.start()
+                elif kind == "done":
+                    self.finish_loading(message[1], message[2])
+                    return
+                elif kind == "error":
+                    self.show_load_error(message[1])
+                    return
+        except queue.Empty:
+            pass
+        self._safe_after(100, self._poll_queue)
 
     def finish_loading(self, total_vulnerabilities: int, passport_data: List[Dict]):
         """Завершает загрузку и показывает результат."""
@@ -627,7 +784,7 @@ class SecurityPassportDialog:
         try:
             if hasattr(self, 'loading_frame') and self.loading_frame.winfo_exists():
                 self.loading_frame.destroy()
-        except:
+        except Exception:
             pass
 
         self.create_widgets()
@@ -639,7 +796,7 @@ class SecurityPassportDialog:
         try:
             if self.dialog.winfo_exists():
                 self.dialog.destroy()
-        except:
+        except Exception:
             pass
 
     def get_node_type_russian(self, node_type_en: str) -> str:
@@ -650,6 +807,17 @@ class SecurityPassportDialog:
             "ARM": "АРМ", "Laptop": "Ноутбук"
         }
         return mapping.get(node_type_en, node_type_en)
+
+    def summary_text(self) -> str:
+        """Строка итога: наибольшая критичность по узлу и срок устранения."""
+        if not self.summary:
+            return "Уязвимостей с оценкой критичности нет"
+        text = (f"Наибольшая критичность: V = {self.summary['V']} — "
+                f"{self.summary['level']}, срок устранения {self.summary['deadline']} "
+                f"({self.summary['cve_id']}, {self.summary['component']})")
+        if self.summary.get("cvss_fallback"):
+            text += "; оценка не по CVSS 3.x"
+        return text
 
     def create_widgets(self):
         """Создаёт основной интерфейс."""
@@ -688,6 +856,24 @@ class SecurityPassportDialog:
             header_frame, text=f"{self.node.name} • {self.get_node_type_russian(self.node.type)}",
             font=("Segoe UI", 13), text_color="gray"
         ).pack(anchor=tk.W)
+        share = ("неизвестна" if self.vulnerable_percent is None
+                 else f"{self.vulnerable_percent:.0f} %")
+        ctk.CTkLabel(
+            header_frame,
+            text=(f"{self.summary_text()}. Доступ из Интернета: "
+                  f"{'да' if self.internet_facing else 'нет'}; "
+                  f"доля уязвимых компонентов: {share}"),
+            font=("Segoe UI", 12), text_color="gray", wraplength=1300, justify="left"
+        ).pack(anchor=tk.W)
+        schema_note = ""
+        try:
+            schema_note = self.db.schema_note()
+        except Exception:
+            pass
+        if schema_note:
+            ctk.CTkLabel(header_frame, text=schema_note, font=("Segoe UI", 11),
+                         text_color="#B26A00", wraplength=1300,
+                         justify="left").pack(anchor=tk.W)
 
         # --- Таблица CVE (верхняя, занимает ~60% высоты) ---
         table_card = ctk.CTkFrame(main_frame)
@@ -721,25 +907,22 @@ class SecurityPassportDialog:
         style.configure("Treeview.Heading", background="#d9d9d9", foreground="black",
                         font=('Segoe UI', 11, 'bold'), height=36)
 
-        columns = ("Идентификатор", "Наименование объекта", "Спецификация",
-                   "Реестр", "CWE", "CVE", "БДУ ФСТЭК", "CVSS V3.1",
-                   "CAPEC", "Этап ККА")
+        self.tree = ttk.Treeview(parent, columns=COLUMNS, show="headings", height=25, selectmode="browse")
 
-        self.tree = ttk.Treeview(parent, columns=columns, show="headings", height=25, selectmode="browse")
-
-        for col in columns:
+        for col in COLUMNS:
             self.tree.heading(col, text=col)
 
-        self.tree.column("Идентификатор", width=120, anchor='center')
-        self.tree.column("Наименование объекта", width=200, anchor='w')
-        self.tree.column("Спецификация", width=250, anchor='w')
-        self.tree.column("Реестр", width=130, anchor='center')
-        self.tree.column("CWE", width=85, anchor='center')
-        self.tree.column("CVE", width=140, anchor='center')
-        self.tree.column("БДУ ФСТЭК", width=130, anchor='center')
-        self.tree.column("CVSS V3.1", width=80, anchor='center')
-        self.tree.column("CAPEC", width=160, anchor='w')
-        self.tree.column("Этап ККА", width=190, anchor='center')
+        widths = {
+            "Идентификатор": (135, 'center'), "Наименование объекта": (180, 'w'),
+            "Спецификация": (220, 'w'), "Реестр": (110, 'center'),
+            "CWE": (135, 'center'), "CVE": (135, 'center'),
+            "БДУ ФСТЭК": (125, 'center'), "CVSS V3.1": (90, 'center'),
+            "V": (55, 'center'), "Уровень (срок)": (200, 'center'),
+            "CAPEC": (105, 'w'), "Этап ККА": (250, 'w'),
+        }
+        for col in COLUMNS:
+            width, anchor = widths[col]
+            self.tree.column(col, width=width, anchor=anchor)
 
         vsb = ttk.Scrollbar(parent, orient="vertical", command=self.tree.yview)
         hsb = ttk.Scrollbar(parent, orient="horizontal", command=self.tree.xview)
@@ -756,45 +939,54 @@ class SecurityPassportDialog:
         self.tree.tag_configure('component_header', background='#f5f5f5', font=('Segoe UI', 11, 'bold'))
         self.tree.tag_configure('capec_continuation', background='#fafafa', foreground='#555555', font=('Segoe UI', 11))
 
+    @staticmethod
+    def passport_rows(passport_data: List[Dict]) -> List[tuple]:
+        """Строки таблицы (теги, значения) — одни и те же для экрана и PDF."""
+        rows: List[tuple] = []
+        blank = ("",) * len(COLUMNS)
+        for section in passport_data:
+            rows.append((('section_header',), ("", section["title"]) + blank[2:]))
+            for item in section["items"]:
+                if item.get("is_header"):
+                    rows.append((('component_header',), (
+                        item.get('identifier', ''),
+                        item.get('component_type', ''),
+                        item.get('component_name', ''),
+                        item.get('registry', '--'),
+                        f"Уязвимостей: {item.get('cves_count', 0)}",
+                        "", "", "",
+                        item.get('V', '--'),
+                        item.get('level', '--'),
+                        "", "")))
+                else:
+                    tags = ('capec_continuation',) if item.get('is_capec_continuation') else ()
+                    rows.append((tags, (
+                        "", "", "", "",
+                        item.get('cwe', ''),
+                        item.get('cve', ''),
+                        item.get('bdu', '--'),
+                        item.get('cvss_v3', '') or '',
+                        item.get('V', ''),
+                        item.get('level', ''),
+                        item.get('capec', '--'),
+                        item.get('stage', '--'))))
+        return rows
+
     def populate_table(self, passport_data: List[Dict], total_vulnerabilities: int):
         """Заполняет таблицу данными."""
         for item in self.tree.get_children():
             self.tree.delete(item)
 
+        empty = ("—",) * len(COLUMNS)
         if not passport_data:
             self.tree.insert("", tk.END, values=(
-                "—", "Нет данных", "Компоненты не найдены",
-                "—", "—", "—", "—", "—", "—", "—"))
+                "—", "Нет данных", "Компоненты не найдены") + empty[3:])
             self.status_label.configure(text="ℹ️ Нет данных для анализа", text_color="gray")
             self.count_label.configure(text="(0)")
             return
 
-        for section in passport_data:
-            self.tree.insert("", tk.END,
-                             values=("", section["title"], "", "", "", "", "", "", "", ""),
-                             tags=('section_header',))
-
-            for item in section["items"]:
-                if item.get("is_header"):
-                    self.tree.insert("", tk.END, values=(
-                        item.get('identifier', ''),
-                        item.get('component_type', ''),
-                        item.get('component_name', ''),
-                        item.get('registry', '--'),
-                        f"🔍 Уязвимостей: {item.get('cves_count', 0)}",
-                        "", "", "", "", ""
-                    ), tags=('component_header',))
-                else:
-                    tags = ('capec_continuation',) if item.get('is_capec_continuation') else ()
-                    self.tree.insert("", tk.END, values=(
-                        "", "", "", "",
-                        item.get('cwe', ''),
-                        item.get('cve', ''),
-                        item.get('bdu', '--'),
-                        item.get('cvss_v3', ''),
-                        item.get('capec', '--'),
-                        item.get('stage', '--')
-                    ), tags=tags)
+        for tags, values in self.passport_rows(passport_data):
+            self.tree.insert("", tk.END, values=values, tags=tags)
 
         if total_vulnerabilities > 0:
             self.status_label.configure(text=f"⚠️ Найдено уязвимостей: {total_vulnerabilities}", text_color="red")
@@ -887,87 +1079,51 @@ class SecurityPassportDialog:
         self.capec_status_label.configure(
             text=f"⚠️ Найдено паттернов атак: {total}", text_color="#E65100")
 
-    def export_to_pdf(self):
-        """Экспортирует паспорт безопасности в PDF (через reportlab).
+    # ------------------------------------------------------------------
+    # Экспорт в PDF
+    # ------------------------------------------------------------------
 
-        Структура документа:
-        - Заголовок с названием узла и датой
-        - Сводка (тип узла, число уязвимостей)
-        - Таблица: повторяет табличное представление на экране,
-          включая строки-заголовки секций и компонентов.
-        - Поддержка кириллицы через шрифт DejaVuSans / Segoe UI, который
-          регистрируется в pdfmetrics. Если системный шрифт не найден,
-          используется встроенный Helvetica (кириллица может не отрисоваться).
-        """
-        try:
-            from tkinter import filedialog
-            from reportlab.lib.pagesizes import A4, landscape
-            from reportlab.lib import colors
-            from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-            from reportlab.lib.units import mm
-            from reportlab.platypus import (
-                SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
-            )
-            from reportlab.pdfbase import pdfmetrics
-            from reportlab.pdfbase.ttfonts import TTFont
-        except ImportError:
-            messagebox.showerror(
-                "Нет библиотеки reportlab",
-                "Для экспорта в PDF требуется reportlab.\n"
-                "Установите: pip install reportlab"
-            )
-            return
-
-        # Собираем данные с отображаемой Treeview
+    def table_rows(self) -> List[tuple]:
+        """Строки таблицы паспорта (теги, значения) — как на экране."""
         rows = []
         for item in self.tree.get_children():
             values = self.tree.item(item)['values']
             tags = self.tree.item(item).get('tags') or ()
             rows.append((tags, [("" if v is None else str(v)) for v in values]))
-
         # Убираем пустую заглушку "Нет данных"
-        rows = [r for r in rows if not (r[1][1] == "Нет данных")]
+        return [r for r in rows if not (len(r[1]) > 1 and r[1][1] == "Нет данных")]
 
-        if not rows:
-            messagebox.showwarning("Нет данных", "Нет данных для экспорта в PDF.")
-            return
+    def write_pdf(self, filename: str, rows: List[tuple]) -> None:
+        """Записывает паспорт в PDF (reportlab), без диалогов.
 
-        # Диалог выбора файла
-        default_name = f"Паспорт_безопасности_{self.node.name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
-        filename = filedialog.asksaveasfilename(
-            parent=self.dialog,
-            title="Сохранить паспорт безопасности в PDF",
-            defaultextension=".pdf",
-            initialfile=default_name,
-            filetypes=[("PDF файлы", "*.pdf")]
+        Структура документа:
+        - Заголовок с названием узла и датой
+        - Сводка: число уязвимостей, наибольшая критичность V, уровень и срок
+        - Таблица: повторяет табличное представление на экране,
+          включая строки-заголовки секций и компонентов, колонки V и уровня
+        - Кириллица — через системный TTF-шрифт (find_pdf_fonts): Segoe UI или
+          Arial в Windows, DejaVu/Liberation в Linux, Arial в macOS
+        """
+        from reportlab.lib.pagesizes import A4, landscape
+        from reportlab.lib import colors
+        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+        from reportlab.lib.units import mm
+        from reportlab.platypus import (
+            SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
         )
-        if not filename:
-            return
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
 
         # Регистрация шрифта с поддержкой кириллицы
-        font_name = "Helvetica"
-        font_bold = "Helvetica-Bold"
-        candidates = [
-            ("DejaVuSans", "DejaVuSans.ttf"),
-            ("DejaVuSans", "DejaVuSans-Bold.ttf"),
-            ("Segoe UITT", r"C:\Windows\Fonts\arial.ttf"),
-            ("Segoe UITT-Bold", r"C:\Windows\Fonts\arialbd.ttf"),
-        ]
-        registered = {}
-        for name, path in candidates:
-            if os.path.exists(path) and name not in registered:
-                try:
-                    pdfmetrics.registerFont(TTFont(name, path))
-                    registered[name] = True
-                except Exception:
-                    pass
-
-        if "Segoe UITT" in registered:
-            font_name = "Segoe UITT"
-            font_bold = "Segoe UITT-Bold" if "Segoe UITT-Bold" in registered else "Segoe UITT"
-        elif "DejaVuSans" in registered:
-            font_name = "DejaVuSans"
-            font_bold = "DejaVuSans"
+        font_name, font_bold = "Helvetica", "Helvetica-Bold"
+        fonts = find_pdf_fonts()
+        if fonts:
+            try:
+                pdfmetrics.registerFont(TTFont("PassportFont", fonts[0]))
+                pdfmetrics.registerFont(TTFont("PassportFont-Bold", fonts[1]))
+                font_name, font_bold = "PassportFont", "PassportFont-Bold"
+            except Exception:
+                pass
 
         # Настраиваем документ (альбомный A4 — под широкую таблицу)
         doc = SimpleDocTemplate(
@@ -977,6 +1133,7 @@ class SecurityPassportDialog:
             rightMargin=10 * mm,
             topMargin=12 * mm,
             bottomMargin=12 * mm,
+            title=f"Паспорт безопасности: {self.node.name}",
         )
 
         styles = getSampleStyleSheet()
@@ -992,15 +1149,21 @@ class SecurityPassportDialog:
         )
         body_style = ParagraphStyle(
             "BodyRu", parent=styles["Normal"],
-            fontName=font_name, fontSize=9, leading=11,
+            fontName=font_name, fontSize=8, leading=10,
         )
+        body_bold = ParagraphStyle("BodyRuBold", parent=body_style, fontName=font_bold)
+        head_size = 8
+        head_style = ParagraphStyle(
+            "HeadRu", fontName=font_bold, fontSize=head_size, leading=10,
+            textColor=colors.white, alignment=1)
 
         story = []
 
         # Заголовок
         story.append(Paragraph("Паспорт безопасности", title_style))
         story.append(Paragraph(
-            f"Узел: <b>{self.node.name}</b> ({self.get_node_type_russian(self.node.type)})",
+            f"Узел: <b>{pdf_text(self.node.name)}</b> "
+            f"({pdf_text(self.get_node_type_russian(self.node.type))})",
             subtitle_style
         ))
         story.append(Paragraph(
@@ -1008,27 +1171,27 @@ class SecurityPassportDialog:
             subtitle_style
         ))
 
-        # Подсчёт общего числа CVE
-        total_cves = sum(
-            1 for tags, v in rows
-            if not ("section_header" in tags or "component_header" in tags)
-            and v[5] and v[5] != "--"
-        )
+        # Число уникальных уязвимостей (CVE или, без CVE, номер БДУ)
+        found = set()
+        for tags, v in rows:
+            if "section_header" in tags or "component_header" in tags:
+                continue
+            key = v[5] if v[5] and v[5] != "--" else v[6]
+            if key and key != "--":
+                found.add(key)
         story.append(Paragraph(
-            f"Всего найдено уязвимостей: <b>{total_cves}</b>",
-            subtitle_style
-        ))
-        story.append(Spacer(1, 8 * mm))
+            f"Всего найдено уязвимостей: <b>{len(found)}</b>", subtitle_style))
+        story.append(Paragraph(pdf_text(self.summary_text()), subtitle_style))
+        share = ("неизвестна" if self.vulnerable_percent is None
+                 else f"{self.vulnerable_percent:.0f} %")
+        story.append(Paragraph(pdf_text(
+            f"Доступ из Интернета (показатель P): {'да' if self.internet_facing else 'нет'}; "
+            f"доля уязвимых компонентов узла (показатель L): {share}"), subtitle_style))
+        story.append(Spacer(1, 6 * mm))
 
-        # Таблица
-        headers = [
-            "Идентификатор", "Наименование объекта", "Спецификация",
-            "Реестр", "CWE", "CVE", "БДУ ФСТЭК", "CVSS V3.1",
-            "CAPEC", "Этап ККА"
-        ]
-        table_data = [[Paragraph(h, ParagraphStyle(
-            "HeadRu", fontName=font_bold, fontSize=9, textColor=colors.white, alignment=1
-        )) for h in headers]]
+        col_widths = pdf_column_widths(rows, font_name, font_bold, head_size,
+                                       pdfmetrics.stringWidth)
+        table_data = [[Paragraph(pdf_text(h), head_style) for h in COLUMNS]]
 
         # Маркируем строки, чтобы назначить стили
         style_cmds = [
@@ -1045,38 +1208,55 @@ class SecurityPassportDialog:
         ]
 
         for idx, (tags, values) in enumerate(rows, start=1):
-            # Оборачиваем длинный текст в Paragraph, чтобы reportlab переносил
-            wrapped = [Paragraph(v or "", body_style) for v in values]
+            bold = "section_header" in tags or "component_header" in tags
+            # Paragraph переносит длинный текст; текст экранирован
+            wrapped = [Paragraph(pdf_text(v), body_bold if bold else body_style)
+                       for v in values]
             table_data.append(wrapped)
 
             if "section_header" in tags:
                 style_cmds.append(("BACKGROUND", (0, idx), (-1, idx), colors.HexColor("#CFD8DC")))
-                style_cmds.append(("FONTNAME", (0, idx), (-1, idx), font_bold))
             elif "component_header" in tags:
                 style_cmds.append(("BACKGROUND", (0, idx), (-1, idx), colors.HexColor("#ECEFF1")))
-                style_cmds.append(("FONTNAME", (0, idx), (-1, idx), font_bold))
-
-        # Ширина колонок — подбираем под альбомный A4 (≈ 277 мм полезной ширины)
-        # Сумма ширин — 277 мм, полезная ширина альбомного A4
-        col_widths = [
-            20 * mm,  # Идентификатор
-            34 * mm,  # Наименование объекта
-            40 * mm,  # Спецификация
-            24 * mm,  # Реестр
-            18 * mm,  # CWE
-            34 * mm,  # CVE
-            28 * mm,  # БДУ ФСТЭК
-            15 * mm,  # CVSS V3.1
-            32 * mm,  # CAPEC
-            32 * mm,  # Этап ККА
-        ]
 
         table = Table(table_data, colWidths=col_widths, repeatRows=1)
         table.setStyle(TableStyle(style_cmds))
         story.append(table)
+        doc.build(story)
+
+    def export_to_pdf(self):
+        """Экспортирует паспорт безопасности в PDF (через reportlab)."""
+        try:
+            from tkinter import filedialog
+            import reportlab  # noqa: F401 — проверяем наличие
+        except ImportError:
+            messagebox.showerror(
+                "Нет библиотеки reportlab",
+                "Для экспорта в PDF требуется reportlab.\n"
+                "Установите: pip install reportlab"
+            )
+            return
+
+        rows = self.table_rows()
+        if not rows:
+            messagebox.showwarning("Нет данных", "Нет данных для экспорта в PDF.")
+            return
+
+        # Диалог выбора файла
+        safe_name = re.sub(r'[\\/:*?"<>|]+', "_", self.node.name)
+        default_name = f"Паспорт_безопасности_{safe_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+        filename = filedialog.asksaveasfilename(
+            parent=self.dialog,
+            title="Сохранить паспорт безопасности в PDF",
+            defaultextension=".pdf",
+            initialfile=default_name,
+            filetypes=[("PDF файлы", "*.pdf")]
+        )
+        if not filename:
+            return
 
         try:
-            doc.build(story)
+            self.write_pdf(filename, rows)
             messagebox.showinfo(
                 "Экспорт завершён",
                 f"Паспорт безопасности сохранён в файл:\n{filename}"
@@ -1088,7 +1268,12 @@ class SecurityPassportDialog:
         """Обновляет данные. Полностью сбрасывает кеш CVE для этого узла."""
         # Полная инвалидация кеша — запрос к базе CVE пойдёт заново
         self.node.properties.pop("security_passport_cache", None)
+        try:
+            from database.vuln_lookup import clear_cache
+            clear_cache()
+        except Exception:
+            pass
         for widget in self.dialog.winfo_children():
             widget.destroy()
         self.show_loading_screen()
-        self.dialog.after(100, self.load_security_data_async)
+        self._safe_after(100, self.load_security_data_async)

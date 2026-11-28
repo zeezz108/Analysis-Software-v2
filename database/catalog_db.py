@@ -25,19 +25,28 @@ class ComponentCatalog:
     """Синглтон для работы с каталогом компонентов."""
 
     _instance = None
+    _instances: Dict[str, "ComponentCatalog"] = {}
     _connection = None
 
-    def __new__(cls):
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-        return cls._instance
+    def __new__(cls, db_path: Optional[str] = None):
+        # Один экземпляр на файл базы; раньше ComponentCatalog(path) падал TypeError
+        key = os.path.normcase(os.path.abspath(
+            db_path or os.path.join(BASE_DIR, "component_catalog.db")))
+        instance = cls._instances.get(key)
+        if instance is None:
+            instance = super().__new__(cls)
+            instance._db_path = key
+            cls._instances[key] = instance
+        if db_path is None:
+            cls._instance = instance
+        return instance
 
     def __init__(self, db_path: Optional[str] = None):
         if self._connection is not None:
             return
 
-        if db_path is None:
-            db_path = os.path.join(BASE_DIR, "component_catalog.db")
+        db_path = db_path or getattr(self, "_db_path", None) or os.path.join(
+            BASE_DIR, "component_catalog.db")
 
         if not os.path.exists(db_path):
             print(f"[CATALOG] БД не найдена: {db_path}")
@@ -367,8 +376,12 @@ class ComponentCatalog:
         """Короткая подпись для колонки «Реестр» в паспорте.
 
         Returns:
-            «Минцифры №12345», «ГИСП» или «зарубежный»
+            «Минцифры №12345», «ГИСП», «зарубежный» или «нет данных»,
+            если каталог не подключён: без него проверить вхождение
+            в реестры нельзя, и «зарубежный» было бы утверждением без основания
         """
+        if not self.available:
+            return "нет данных"
         found = self.lookup_registry(title, vendor, product)
         if not found:
             return "зарубежный"

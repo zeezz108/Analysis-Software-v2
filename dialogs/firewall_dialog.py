@@ -16,12 +16,16 @@ from typing import Optional
 from utils.theme import center_window
 
 from models.node import Node
-from models.firewall import FirewallRule, FirewallManager
+from models.firewall import (FirewallRule, FirewallManager, DEFAULT_POLICIES,
+                             DEFAULT_POLICY_ALLOW, DEFAULT_POLICY_DISPLAY, normalize_policy)
+from utils.validators import validate_address_or_network, validate_ports_list
 from utils.generators import uid
 
 
 class FirewallDialog:
     """Главный диалог настройки межсетевого экрана."""
+
+    TREE_STYLE = "FirewallRules.Treeview"
 
     def __init__(self, parent, node: Node, firewall_manager=None):
         self.parent = parent
@@ -204,6 +208,19 @@ class FirewallDialog:
             font=("Segoe UI", 11)
         ).pack(side=tk.LEFT, padx=10)
 
+        # Политика по умолчанию: что делать с трафиком, к которому не подошло ни одно правило
+        policy_frame = ctk.CTkFrame(bottom_frame, fg_color="transparent")
+        policy_frame.pack(side=tk.LEFT, padx=(20, 10))
+        ctk.CTkLabel(policy_frame, text="Политика по умолчанию:",
+                     font=("Segoe UI", 11, "bold")).pack(side=tk.LEFT, padx=(0, 6))
+        self.policy_var = tk.StringVar(
+            value=normalize_policy(getattr(self.manager, "default_policy", DEFAULT_POLICY_ALLOW)))
+        for value in DEFAULT_POLICIES:
+            ctk.CTkRadioButton(policy_frame, text=DEFAULT_POLICY_DISPLAY[value],
+                               variable=self.policy_var, value=value,
+                               command=self.on_policy_changed,
+                               font=("Segoe UI", 11)).pack(side=tk.LEFT, padx=4)
+
         btn_frame = ctk.CTkFrame(bottom_frame, fg_color="transparent")
         btn_frame.pack(side=tk.RIGHT)
 
@@ -276,16 +293,21 @@ class FirewallDialog:
 
         columns = ("Статус", "Действие", "Источник", "Назначение", "Протокол", "Порты назн.")
 
-        # Стиль таблицы
+        # Стиль таблицы — собственный именованный, глобальный «Treeview» не трогаем.
+        # rowheight в масштабе экрана: при 200 % строки иначе обрезаются пополам.
+        from utils.theme import sp
         style = ttk.Style()
+        style.theme_use("clam")
         if ctk.get_appearance_mode() == "Dark":
-            style.theme_use("clam")
-            style.configure("Treeview", background="#2b2b2b", foreground="white", fieldbackground="#2b2b2b")
-            style.configure("Treeview.Heading", background="#3b3b3b", foreground="white")
+            style.configure(self.TREE_STYLE, background="#2b2b2b", foreground="white",
+                            fieldbackground="#2b2b2b", font=("Segoe UI", 10), rowheight=sp(26))
+            style.configure(f"{self.TREE_STYLE}.Heading", background="#3b3b3b", foreground="white",
+                            font=("Segoe UI", 10, "bold"))
         else:
-            style.theme_use("clam")
-            style.configure("Treeview", background="white", foreground="black", fieldbackground="white")
-            style.configure("Treeview.Heading", background="#f0f0f0", foreground="black")
+            style.configure(self.TREE_STYLE, background="white", foreground="black",
+                            fieldbackground="white", font=("Segoe UI", 10), rowheight=sp(26))
+            style.configure(f"{self.TREE_STYLE}.Heading", background="#f0f0f0", foreground="black",
+                            font=("Segoe UI", 10, "bold"))
 
         # Скроллы
         vsb = ttk.Scrollbar(list_frame, orient="vertical")
@@ -297,7 +319,7 @@ class FirewallDialog:
         self.rules_tree = ttk.Treeview(
             list_frame, columns=columns, show="headings",
             yscrollcommand=vsb.set, xscrollcommand=hsb.set,
-            height=18, selectmode="browse"
+            height=18, selectmode="browse", style=self.TREE_STYLE
         )
 
         vsb.config(command=self.rules_tree.yview)
@@ -469,6 +491,10 @@ class FirewallDialog:
 
     def toggle_notifications(self):
         self.manager.notification_enabled = self.notify_var.get()
+
+    def on_policy_changed(self):
+        """Политика по умолчанию: «Разрешать» или «Запрещать»."""
+        self.manager.default_policy = normalize_policy(self.policy_var.get())
 
     def save_settings(self):
         self.saved = True
@@ -714,34 +740,64 @@ class FirewallRuleDialog:
         self.source_port_var.set(str(random.randint(1024, 65535)))
         self.destination_port_var.set(random.choice(["80", "443", "22", "3389"]))
 
-    def save_rule(self):
-        """Сохраняет правило."""
+    def validate_rule_fields(self):
+        """Проверяет поля правила. Возвращает словарь значений или None (ошибка показана)."""
         source_addr = self.source_var.get().strip() or "any"
         destination_addr = self.destination_var.get().strip() or "any"
-        interface = self.interface_var.get()
+        if source_addr.lower() == "any":
+            source_addr = "any"
+        if destination_addr.lower() == "any":
+            destination_addr = "any"
+        protocol = self.protocol_rule_var.get()
+        source_ports = self.source_port_var.get().strip()
+        destination_ports = self.destination_port_var.get().strip()
+
+        hint = "Укажите any, IP-адрес (192.168.1.10) или подсеть (192.168.1.0/24)."
+        if not validate_address_or_network(source_addr):
+            messagebox.showerror("Ошибка в правиле",
+                                 f"Неверный адрес источника: «{source_addr}».\n{hint}")
+            return None
+        if not validate_address_or_network(destination_addr):
+            messagebox.showerror("Ошибка в правиле",
+                                 f"Неверный адрес назначения: «{destination_addr}».\n{hint}")
+            return None
+        if (source_ports or destination_ports) and protocol not in ("tcp", "udp"):
+            messagebox.showerror("Ошибка в правиле",
+                                 "Порты указываются только для протоколов TCP и UDP.\n"
+                                 "Выберите протокол или очистите поля портов.")
+            return None
+        ports_hint = "Номера от 1 до 65535 через запятую, диапазон — через дефис: 80,443,1000-2000."
+        if not validate_ports_list(source_ports):
+            messagebox.showerror("Ошибка в правиле",
+                                 f"Неверные порты источника: «{source_ports}».\n{ports_hint}")
+            return None
+        if not validate_ports_list(destination_ports):
+            messagebox.showerror("Ошибка в правиле",
+                                 f"Неверные порты назначения: «{destination_ports}».\n{ports_hint}")
+            return None
+        return {
+            "action": self.action_rule_var.get(),
+            "protocol": protocol,
+            "source_address": source_addr,
+            "destination_address": destination_addr,
+            "interface": self.interface_var.get(),
+            "source_ports": source_ports,
+            "destination_ports": destination_ports,
+            "description": self.description_var.get().strip(),
+        }
+
+    def save_rule(self):
+        """Сохраняет правило (после проверки полей)."""
+        values = self.validate_rule_fields()
+        if values is None:
+            return
 
         if self.rule:
             rule = self.rule
-            rule.action = self.action_rule_var.get()
-            rule.protocol = self.protocol_rule_var.get()
-            rule.source_address = source_addr
-            rule.destination_address = destination_addr
-            rule.interface = interface
-            rule.source_ports = self.source_port_var.get().strip()
-            rule.destination_ports = self.destination_port_var.get().strip()
-            rule.description = self.description_var.get().strip()
+            for key, value in values.items():
+                setattr(rule, key, value)
         else:
-            rule = FirewallRule(
-                action=self.action_rule_var.get(),
-                protocol=self.protocol_rule_var.get(),
-                source_address=source_addr,
-                destination_address=destination_addr,
-                interface=interface,
-                source_ports=self.source_port_var.get().strip(),
-                destination_ports=self.destination_port_var.get().strip(),
-                description=self.description_var.get().strip(),
-                enabled=True
-            )
+            rule = FirewallRule(enabled=True, **values)
 
         self.result = rule
         self.dialog.destroy()

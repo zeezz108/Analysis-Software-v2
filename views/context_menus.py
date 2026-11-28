@@ -85,6 +85,13 @@ class NodeContextMenuHandler:
             canvas_view: Экземпляр CanvasView
             node: Узел, для которого показывается меню
         """
+        menu = NodeContextMenuHandler.build_menu(canvas_view, node)
+        menu.tk_popup(event.x_root, event.y_root)
+        menu.grab_release()
+
+    @staticmethod
+    def build_menu(canvas_view: 'CanvasView', node: 'Node') -> Menu:
+        """Собирает контекстное меню узла (без показа)."""
         menu = Menu(canvas_view.root, tearoff=0)
 
         # ===== ОСНОВНЫЕ ДЕЙСТВИЯ =====
@@ -154,7 +161,8 @@ class NodeContextMenuHandler:
             command=lambda: canvas_view.delete_node(node)
         )
 
-        menu.add_separator()
+        # Разделитель — только перед разделом, который действительно есть:
+        # два разделителя подряд выглядели как пустой пункт меню
 
         # ===== ВИРТУАЛЬНЫЕ МАШИНЫ (для сервера виртуализации) =====
         if node.type == "VirtualizationServer" and node.virtual_machines:
@@ -174,8 +182,7 @@ class NodeContextMenuHandler:
                 command=lambda: NodeContextMenuHandler._quick_reload(canvas_view, node)
             )
 
-        menu.tk_popup(event.x_root, event.y_root)
-        menu.grab_release()
+        return menu
 
     @staticmethod
     def _quick_reload(canvas_view: 'CanvasView', node: 'Node'):

@@ -39,11 +39,12 @@ NVD NIST — как раз такой иной источник, поэтому 
 import os
 import re
 import sqlite3
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-__all__ = ["BDUDatabase", "EXPLOIT_PUBLIC", "EXPLOIT_EXISTS", "EXPLOIT_UNKNOWN"]
+__all__ = ["BDUDatabase", "EXPLOIT_PUBLIC", "EXPLOIT_EXISTS", "EXPLOIT_UNKNOWN",
+           "exploit_rank"]
 
 
 # ===================================================================
@@ -53,6 +54,29 @@ __all__ = ["BDUDatabase", "EXPLOIT_PUBLIC", "EXPLOIT_EXISTS", "EXPLOIT_UNKNOWN"]
 EXPLOIT_PUBLIC = "Существует в открытом доступе"
 EXPLOIT_EXISTS = "Существует"
 EXPLOIT_UNKNOWN = "Данные уточняются"
+
+
+def exploit_rank(status: str) -> int:
+    """Насколько сильны сведения об эксплойте: чем больше, тем выше E.
+
+    2 — «Существует в открытом доступе», 1 — «Существует»,
+    0 — «Данные уточняются», пусто и прочее («Отсутствует»).
+    """
+    text = (status or "").strip().lower()
+    if not text or "отсутств" in text or text.startswith("не "):
+        return 0
+    if "существует" in text:
+        return 2 if "открыт" in text else 1
+    return 0
+
+
+def _casefold(value):
+    """Регистронезависимое сравнение и для кириллицы.
+
+    Встроенные LOWER() и LIKE в SQLite понимают регистр только у латиницы:
+    поиск «Ред ОС» не находил «РЕД ОС».
+    """
+    return value.casefold() if isinstance(value, str) else value
 
 
 # Разбор строки уровня опасности:
@@ -91,32 +115,50 @@ def _parse_cvss_scores(severity: str) -> Dict[str, float]:
 
 
 class BDUDatabase:
-    """Синглтон для работы с банком данных угроз ФСТЭК России."""
+    """Синглтон для работы с банком данных угроз ФСТЭК России.
+
+    Один экземпляр на файл базы: BDUDatabase() — база по умолчанию,
+    BDUDatabase(path) — указанная.
+    """
 
     _instance = None
+    _instances: Dict[str, "BDUDatabase"] = {}
     _connection = None
     _cve_index = None   # Ленивое соответствие CVE → BDU, см. _ensure_cve_index()
 
-    def __new__(cls, *args, **kwargs):
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-        return cls._instance
+    def __new__(cls, db_path: Optional[str] = None, *args, **kwargs):
+        key = os.path.normcase(os.path.abspath(
+            db_path or os.path.join(BASE_DIR, "bdu_fstec.db")))
+        instance = cls._instances.get(key)
+        if instance is None:
+            instance = super().__new__(cls)
+            instance._db_path = key
+            instance._missing_reported = False
+            cls._instances[key] = instance
+        if db_path is None:
+            cls._instance = instance
+        return instance
 
     def __init__(self, db_path: Optional[str] = None):
         if self._connection is not None:
             return
 
-        if db_path is None:
-            db_path = os.path.join(BASE_DIR, "bdu_fstec.db")
+        db_path = db_path or getattr(self, "_db_path", None) or os.path.join(
+            BASE_DIR, "bdu_fstec.db")
 
         if not os.path.exists(db_path):
-            print(f"[БДУ] БД не найдена: {db_path}")
+            # Сообщаем один раз: окна создают BDUDatabase() на каждый поиск
+            if not getattr(self, "_missing_reported", False):
+                print(f"[БДУ] БД не найдена: {db_path}")
+                self._missing_reported = True
             self._connection = None
             return
 
         print(f"[БДУ] Подключение к: {db_path}")
         self._connection = sqlite3.connect(db_path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
+        self._connection.create_function("casefold", 1, _casefold, deterministic=True)
+        self._cve_index = None
 
     @property
     def available(self) -> bool:
@@ -218,19 +260,30 @@ class BDUDatabase:
         медленным, поэтому соответствие один раз собирается в память.
 
         Строится лениво, при первом обращении.
+
+        Если на одну CVE приходится несколько записей БДУ, берётся запись
+        с наибольшим показателем эксплуатируемости: «эксплойт существует»
+        важнее «данные уточняются» (п. 16 Методики — наибольшее значение).
+        Раньше бралась первая попавшаяся, и E мог занижаться. При равных
+        сведениях — более свежая запись.
         """
         if getattr(self, "_cve_index", None) is not None:
             return self._cve_index
 
-        index: Dict[str, str] = {}
+        best: Dict[str, Tuple[int, str, str]] = {}
         cursor = self._connection.cursor()
+        # fix_status — наличие эксплойта (колонки перепутаны при импорте)
         cursor.execute(
-            "SELECT bdu_id, cve_id FROM bdu_entries "
+            "SELECT bdu_id, cve_id, fix_status, publish_date FROM bdu_entries "
             "WHERE cve_id IS NOT NULL AND cve_id != ''")
-        for bdu_id, raw in cursor.fetchall():
+        for bdu_id, raw, exploit, published in cursor.fetchall():
+            rank = (exploit_rank(exploit), published or "", bdu_id)
             for cve in _CVE_RE.findall(raw):
-                index.setdefault(cve.upper(), bdu_id)
+                cve = cve.upper()
+                if cve not in best or rank > best[cve]:
+                    best[cve] = rank
 
+        index = {cve: rank[2] for cve, rank in best.items()}
         self._cve_index = index
         return index
 
@@ -292,23 +345,47 @@ class BDUDatabase:
         return {cve: records[bdu_id] for cve, bdu_id in wanted.items()
                 if bdu_id in records}
 
+    def get_many_by_bdu_id(self, bdu_ids: Iterable[str]) -> Dict[str, Dict]:
+        """Пакетный поиск записей по идентификаторам БДУ («BDU:2021-05516»).
+
+        Нужен отечественным изделиям: у их уязвимостей часто нет CVE,
+        и запись находится только по номеру БДУ.
+        """
+        ids = list(dict.fromkeys(b.strip() for b in bdu_ids if b and b.strip()))
+        if not self._connection or not ids:
+            return {}
+        records: Dict[str, Dict] = {}
+        cursor = self._connection.cursor()
+        CHUNK = 400
+        for start in range(0, len(ids), CHUNK):
+            chunk = ids[start:start + CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            cursor.execute(
+                f"SELECT * FROM bdu_entries WHERE bdu_id IN ({placeholders})", chunk)
+            for row in cursor.fetchall():
+                records[row["bdu_id"]] = self._normalize(row)
+        return records
+
     def search_by_product(self, vendor: str = "", product: str = "",
                           limit: int = 50) -> List[Dict]:
         """Ищет записи БДУ по производителю и наименованию продукта.
 
         Нужен для отечественных компонентов, которых нет в NVD: у них
         не будет CVE, но запись в БДУ может быть.
+
+        Сравнение без учёта регистра и для кириллицы: «Ред ОС» находит
+        «РЕД ОС» (встроенный LIKE SQLite различает регистр русских букв).
         """
         if not self._connection:
             return []
 
         conditions, params = [], []
         if vendor:
-            conditions.append("vendor LIKE ?")
-            params.append(f"%{vendor}%")
+            conditions.append("casefold(vendor) LIKE ?")
+            params.append(f"%{_casefold(vendor)}%")
         if product:
-            conditions.append("product LIKE ?")
-            params.append(f"%{product}%")
+            conditions.append("casefold(product) LIKE ?")
+            params.append(f"%{_casefold(product)}%")
         if not conditions:
             return []
 

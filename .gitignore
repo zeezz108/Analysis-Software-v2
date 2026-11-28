@@ -23,3 +23,13 @@ schemes/
 
 # Скачиваемый исходник CAPEC — не нужен в репозитории
 scripts/capec_latest.xml
+
+# Ключ NVD API и журнал переимпорта базы CVE — локальные
+scripts/nvd_api_key.txt
+scripts/import_nvd.log
+# Временные файлы переимпорта базы CVE и прежняя база после замены
+database/*.db.new
+database/*.db.bak
+database/*.probe
+database/CVE-all.json.xz
+database/CVE-all.json.xz.part

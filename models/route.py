@@ -5,7 +5,7 @@
 """
 
 from dataclasses import dataclass
-from typing import Dict, Any
+from typing import Dict, Any, List
 
 from utils.generators import uid
 
@@ -89,7 +89,8 @@ class Route:
             >>> route.is_default_route()
             True
         """
-        return self.destination == "0.0.0.0" and self.netmask == "0.0.0.0"
+        # Окно маршрута хранит маску в CIDR («0»), пресеты и старые файлы — «0.0.0.0»
+        return str(self.destination).strip() == "0.0.0.0" and self.prefix_length() == 0
 
     def is_connected_route(self) -> bool:
         """
@@ -105,36 +106,28 @@ class Route:
         Возвращает сеть в формате CIDR.
 
         Returns:
-            Строка вида "192.168.1.0/24"
+            Строка вида "192.168.1.0/24"; при некорректной маске маска
+            выводится как есть, без подмены на /0
 
         Example:
             >>> route = Route(route_id="1", destination="192.168.1.0", netmask="24")
             >>> route.get_cidr_notation()
             '192.168.1.0/24'
         """
-        if self.netmask.isdigit():
+        prefix = self.prefix_length()
+        if prefix < 0:
             return f"{self.destination}/{self.netmask}"
-
-        # Если маска в десятичном формате, пробуем преобразовать
-        try:
-            from utils.network_utils import decimal_mask_to_cidr
-            cidr = decimal_mask_to_cidr(self.netmask)
-            return f"{self.destination}/{cidr}"
-        except Exception:
-            return f"{self.destination}/{self.netmask}"
+        return f"{self.destination}/{prefix}"
 
     def prefix_length(self) -> int:
         """Возвращает длину префикса маски в битах (CIDR).
 
         Используется для Longest Prefix Match при выборе маршрута.
+        Для некорректной маски возвращает -1 (маршрут ни с чем не совпадает).
         """
-        try:
-            if self.netmask.isdigit():
-                return max(0, min(32, int(self.netmask)))
-            from utils.network_utils import decimal_mask_to_cidr
-            return decimal_mask_to_cidr(self.netmask)
-        except Exception:
-            return 0
+        from utils.network_utils import mask_prefix
+        prefix = mask_prefix(self.netmask)
+        return -1 if prefix is None else prefix
 
     def normalized_destination(self) -> str:
         """Возвращает адрес сети, нормализованный по маске (host bits = 0).
@@ -151,7 +144,7 @@ class Route:
         """Проверяет, подходит ли этот маршрут для данного IP."""
         try:
             from utils.network_utils import is_ip_in_network
-            if self.destination == "0.0.0.0" and self.prefix_length() == 0:
+            if self.is_default_route():
                 # Default-route совпадает с любым IP
                 return True
             return is_ip_in_network(ip, self.destination, self.netmask)
@@ -275,6 +268,41 @@ class Route:
             interface=interface,
             metric=metric
         )
+
+
+def connected_routes_for_ports(ports: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Connected-маршруты узла по IP и маскам его портов.
+
+    Порты с одинаковыми IP и маской — это коммутируемая группа (как LAN-порты
+    домашнего маршрутизатора со встроенным коммутатором): у группы один
+    интерфейс третьего уровня и один connected-маршрут. Имена портов группы
+    перечисляются в поле "interface" через запятую.
+
+    Returns:
+        Список словарей: destination, cidr, ip, interface, ports (имена портов).
+    """
+    from utils.network_utils import parse_ipv4, mask_prefix
+    import ipaddress
+    groups: Dict[tuple, Dict[str, Any]] = {}
+    order: List[tuple] = []
+    for port in ports or []:
+        ip = parse_ipv4(port.get("ip_address", ""))
+        prefix = mask_prefix(port.get("subnet_mask", ""))
+        if ip is None or prefix is None or prefix <= 0:
+            continue
+        network = ipaddress.IPv4Network(f"{ip}/{prefix}", strict=False)
+        key = (str(ip), prefix)
+        if key not in groups:
+            groups[key] = {"destination": str(network.network_address), "cidr": prefix,
+                           "ip": str(ip), "ports": []}
+            order.append(key)
+        groups[key]["ports"].append(port.get("name", "") or port.get("port_id", ""))
+    result = []
+    for key in order:
+        g = groups[key]
+        g["interface"] = ", ".join(n for n in g["ports"] if n)
+        result.append(g)
+    return result
 
 
 # Специальные константы для маршрутов

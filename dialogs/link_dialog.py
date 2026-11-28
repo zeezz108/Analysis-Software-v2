@@ -160,27 +160,28 @@ class LinkPortSelectionDialog:
             height=38, font=("Segoe UI", 13)
         ).pack(side=tk.RIGHT, padx=5)
 
+    def _wifi_configs(self):
+        """Возможные Wi-Fi соединения: (ap_узел, ap_порт, клиент_узел, клиент_порт).
+
+        Точка доступа принимает несколько клиентов, поэтому подключённые
+        клиенты её не исключают; клиент подключается только к одной точке.
+        """
+        configs = []
+        for ap_node, client_node in ((self.node_a, self.node_b), (self.node_b, self.node_a)):
+            for ap_port in ap_node.ports:
+                if ap_port.get("port_type") != "wifi" or ap_port.get("wifi_role") != "ap":
+                    continue
+                for client_port in client_node.ports:
+                    if client_port.get("port_type") != "wifi" or client_port.get("wifi_role") != "client":
+                        continue
+                    if client_port.get("connected_to_ap"):
+                        continue
+                    configs.append((ap_node, ap_port, client_node, client_port))
+        return configs
+
     def can_create_wifi_connection(self) -> bool:
         """Проверяет, можно ли создать Wi-Fi соединение."""
-        # Ищем AP порт в первом узле и client порт во втором
-        for port_a in self.node_a.ports:
-            if port_a.get("port_type") == "wifi" and port_a.get("wifi_role") == "ap":
-                if not port_a.get("connected_clients"):
-                    for port_b in self.node_b.ports:
-                        if port_b.get("port_type") == "wifi" and port_b.get("wifi_role") == "client":
-                            if not port_b.get("connected_to_ap"):
-                                return True
-
-        # Ищем AP порт во втором узле и client порт в первом
-        for port_b in self.node_b.ports:
-            if port_b.get("port_type") == "wifi" and port_b.get("wifi_role") == "ap":
-                if not port_b.get("connected_clients"):
-                    for port_a in self.node_a.ports:
-                        if port_a.get("port_type") == "wifi" and port_a.get("wifi_role") == "client":
-                            if not port_a.get("connected_to_ap"):
-                                return True
-
-        return False
+        return bool(self._wifi_configs())
 
     def on_connection_type_changed(self):
         """Обработчик изменения типа соединения."""
@@ -263,25 +264,7 @@ class LinkPortSelectionDialog:
 
     def show_wifi_ports(self):
         """Показывает выбор Wi-Fi портов."""
-        configs = []
-
-        # Вариант 1: A - AP, B - Client
-        for port_a in self.node_a.ports:
-            if port_a.get("port_type") == "wifi" and port_a.get("wifi_role") == "ap":
-                if not port_a.get("connected_clients"):
-                    for port_b in self.node_b.ports:
-                        if port_b.get("port_type") == "wifi" and port_b.get("wifi_role") == "client":
-                            if not port_b.get("connected_to_ap"):
-                                configs.append(("A_AP_B_Client", port_a, port_b))
-
-        # Вариант 2: B - AP, A - Client
-        for port_b in self.node_b.ports:
-            if port_b.get("port_type") == "wifi" and port_b.get("wifi_role") == "ap":
-                if not port_b.get("connected_clients"):
-                    for port_a in self.node_a.ports:
-                        if port_a.get("port_type") == "wifi" and port_a.get("wifi_role") == "client":
-                            if not port_a.get("connected_to_ap"):
-                                configs.append(("B_AP_A_Client", port_b, port_a))
+        configs = self._wifi_configs()
 
         if not configs:
             no_wifi_frame = ctk.CTkFrame(self.ports_frame)
@@ -307,15 +290,21 @@ class LinkPortSelectionDialog:
             font=("Segoe UI", 14, "bold")
         ).pack(anchor=tk.W, padx=10, pady=(10, 10))
 
+        # Значение радиокнопки — короткий ключ, а выбор хранится кортежем:
+        # id портов сами содержат «_», и разбор строки «ap_<id>_client_<id>»
+        # по «_» ломался
         self.wifi_config_var = tk.StringVar()
+        self.wifi_choices = {}
 
-        for config_type, ap_port, client_port in configs:
-            if config_type.startswith("A_AP"):
-                text = f"📶 {self.node_a.name}:{ap_port['name']} [AP] → {self.node_b.name}:{client_port['name']} [Client]"
-                value = f"ap_{ap_port['port_id']}_client_{client_port['port_id']}"
-            else:
-                text = f"📶 {self.node_b.name}:{ap_port['name']} [AP] → {self.node_a.name}:{client_port['name']} [Client]"
-                value = f"ap_{ap_port['port_id']}_client_{client_port['port_id']}"
+        value = ""
+        for index, (ap_node, ap_port, client_node, client_port) in enumerate(configs):
+            clients = len(ap_port.get("connected_clients") or [])
+            busy = f" (клиентов: {clients})" if clients else ""
+            text = (f"📶 {ap_node.name}:{ap_port['name']} [AP]{busy} → "
+                    f"{client_node.name}:{client_port['name']} [Client]")
+            value = f"wifi{index}"
+            self.wifi_choices[value] = (ap_node.id, ap_port["port_id"],
+                                        client_node.id, client_port["port_id"])
 
             rb = ctk.CTkRadioButton(
                 config_frame, text=text, variable=self.wifi_config_var,
@@ -466,39 +455,20 @@ class LinkPortSelectionDialog:
             messagebox.showerror("Ошибка", "Выберите Wi-Fi соединение!")
             return
 
-        config = self.wifi_config_var.get()
-        parts = config.split('_')
+        choice = getattr(self, "wifi_choices", {}).get(self.wifi_config_var.get())
+        if not choice:
+            messagebox.showerror("Ошибка", "Не удалось определить параметры соединения")
+            return
 
-        if len(parts) == 4 and parts[0] == 'ap' and parts[2] == 'client':
-            ap_port_id = parts[1]
-            client_port_id = parts[3]
-
-            # Проверяем, в каком узле находится AP
-            for port in self.node_a.ports:
-                if port["port_id"] == ap_port_id:
-                    self.result = {
-                        "type": "wifi",
-                        "ap_node_id": self.node_a.id,
-                        "ap_port_id": ap_port_id,
-                        "client_node_id": self.node_b.id,
-                        "client_port_id": client_port_id
-                    }
-                    self.dialog.destroy()
-                    return
-
-            for port in self.node_b.ports:
-                if port["port_id"] == ap_port_id:
-                    self.result = {
-                        "type": "wifi",
-                        "ap_node_id": self.node_b.id,
-                        "ap_port_id": ap_port_id,
-                        "client_node_id": self.node_a.id,
-                        "client_port_id": client_port_id
-                    }
-                    self.dialog.destroy()
-                    return
-
-        messagebox.showerror("Ошибка", "Не удалось определить параметры соединения")
+        ap_node_id, ap_port_id, client_node_id, client_port_id = choice
+        self.result = {
+            "type": "wifi",
+            "ap_node_id": ap_node_id,
+            "ap_port_id": ap_port_id,
+            "client_node_id": client_node_id,
+            "client_port_id": client_port_id
+        }
+        self.dialog.destroy()
 
 
 # Удобная функция-обёртка

@@ -11,26 +11,40 @@ import os
 import sqlite3
 from typing import List, Dict, Optional, Set
 
+from config.kka_stages import stage_label
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 class CAPECDatabase:
-    """Синглтон для работы с базой данных CAPEC."""
+    """Синглтон для работы с базой данных CAPEC.
+
+    Один экземпляр на файл базы: CAPECDatabase() — база по умолчанию,
+    CAPECDatabase(path) — указанная (раньше второй вариант падал TypeError).
+    """
 
     _instance = None
+    _instances: Dict[str, "CAPECDatabase"] = {}
     _connection = None
 
-    def __new__(cls):
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-        return cls._instance
+    def __new__(cls, db_path: Optional[str] = None):
+        key = os.path.normcase(os.path.abspath(
+            db_path or os.path.join(BASE_DIR, "capec_database.db")))
+        instance = cls._instances.get(key)
+        if instance is None:
+            instance = super().__new__(cls)
+            instance._db_path = key
+            cls._instances[key] = instance
+        if db_path is None:
+            cls._instance = instance
+        return instance
 
     def __init__(self, db_path: Optional[str] = None):
         if self._connection is not None:
             return
 
-        if db_path is None:
-            db_path = os.path.join(BASE_DIR, "capec_database.db")
+        db_path = db_path or getattr(self, "_db_path", None) or os.path.join(
+            BASE_DIR, "capec_database.db")
 
         if not os.path.exists(db_path):
             print(f"[CAPEC] БД не найдена: {db_path}")
@@ -113,11 +127,13 @@ class CAPECDatabase:
 
     # ── Маппинг ATT&CK technique ID → Этап ККА (4 этапа) ───────────────────
     # Модель Комплексной Компьютерной Атаки: 4 последовательных этапа.
-    # Ключ: числовой ID техники ATT&CK (без "T" и без суффикса .xxx)
+    # Ключ: числовой ID техники ATT&CK (без "T" и без суффикса .xxx).
+    # Номера этапов прежние; подписи — с плаката «Шаблон атак» через
+    # config/kka_stages.py, единственный источник названий этапов.
     _ATTACK_STAGE: Dict[int, str] = {
-        # Этап 1 — Внедрение и легализация
+        # Этап 1
         # Recon (TA0043) + Initial Access (TA0001) + Execution (TA0002)
-        **{t: "Этап 1: Внедрение и легализация" for t in [
+        **{t: stage_label(1) for t in [
             # Reconnaissance
             1595, 1592, 1589, 1590, 1591, 1598, 1597, 1596, 1593, 1594,
             # Discovery
@@ -129,10 +145,10 @@ class CAPECDatabase:
             # Execution
             1059, 1203, 1559, 1106, 1053, 1129, 1072, 1569, 1204, 1047,
         ]},
-        # Этап 2 — Распространение
+        # Этап 2
         # Persistence (TA0003) + C2 (TA0011) + Defense Evasion (TA0005)
         # + Lateral Movement (TA0008)
-        **{t: "Этап 2: Распространение" for t in [
+        **{t: stage_label(2) for t in [
             # Persistence
             1098, 1197, 1547, 1037, 1176, 1554, 1136, 1543, 1546,
             1574, 1525, 1556, 1137, 1542, 1505, 1205,
@@ -145,16 +161,16 @@ class CAPECDatabase:
             # Lateral Movement
             1210, 1534, 1570, 1563, 1021, 1080,
         ]},
-        # Этап 3 — Повышение привилегий
+        # Этап 3
         # Privilege Escalation (TA0004) + Credential Access (TA0006)
-        **{t: "Этап 3: Повышение привилегий" for t in [
+        **{t: stage_label(3) for t in [
             1548, 1134, 1484, 1611, 1068, 1055,
             1110, 1555, 1212, 1187, 1606, 1056, 1557, 1111, 1003,
             1528, 1539, 1558, 1552,
         ]},
-        # Этап 4 — НСД к защищаемой информации
+        # Этап 4
         # Collection (TA0009) + Exfiltration (TA0010) + Impact (TA0040)
-        **{t: "Этап 4: НСД к информации" for t in [
+        **{t: stage_label(4) for t in [
             # Collection + Exfiltration
             1560, 1123, 1119, 1185, 1213, 1005, 1039, 1025, 1074,
             1114, 1115, 1530, 1602,
@@ -190,12 +206,8 @@ class CAPECDatabase:
         262: 4,   # Manipulate System Resources      — воздействие на ресурсы системы
     }
 
-    _STAGE_NAMES = {
-        1: "Этап 1: Внедрение и легализация",
-        2: "Этап 2: Распространение",
-        3: "Этап 3: Повышение привилегий",
-        4: "Этап 4: НСД к информации",
-    }
+    # Подписи этапов — с плаката «Шаблон атак» (config/kka_stages.py)
+    _STAGE_NAMES = {n: stage_label(n) for n in (1, 2, 3, 4)}
 
     # Насколько глубоко подниматься по ChildOf в поисках категории
     _MAX_HIERARCHY_DEPTH = 5
@@ -297,26 +309,26 @@ class CAPECDatabase:
                                    "social engineer", "brute force",
                                    "inject", "execute", "payload", "shellcode",
                                    "malware", "trojan", "backdoor", "exploit")):
-            return "Этап 1: Внедрение и легализация"
+            return stage_label(1)
         # Этап 2: закрепление, управление, распространение, сокрытие
         if any(k in text for k in ("persist", "autorun", "startup", "scheduled task",
                                    "registry", "hook", "command and control", "c2",
                                    "beacon", "remote control", "lateral", "pivot",
                                    "spread", "propagat", "evad", "obfuscat",
                                    "hide", "conceal", "rootkit", "move")):
-            return "Этап 2: Распространение"
+            return stage_label(2)
         # Этап 3: повышение привилегий, кража учётных данных
         if any(k in text for k in ("privilege", "escalat", "elevat", "admin",
                                    "root", "permission", "credential", "bypass",
                                    "token", "impersonat")):
-            return "Этап 3: Повышение привилегий"
+            return stage_label(3)
         # Этап 4: НСД, вывод данных, деструктивное воздействие
         if any(k in text for k in ("exfiltrat", "collect", "harvest", "steal",
                                    "intercept", "sniff", "dump", "denial",
                                    "destruct", "ransomware", "wipe", "overflow",
                                    "flood", "corrupt", "tamper", "defac",
                                    "dos", "ddos", "unauthorized access")):
-            return "Этап 4: НСД к информации"
+            return stage_label(4)
 
         return "--"
 

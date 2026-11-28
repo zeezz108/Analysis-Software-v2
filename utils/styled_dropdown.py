@@ -6,6 +6,9 @@
 - скроллится колёсиком мыши
 - фильтруется по вводу
 - стилизован под тему приложения
+- умеет показывать «шаг не нужен»: вместо пустого поля, по которому
+  непонятно, можно ли в нём что-то выбрать, выводится серая плашка
+  с пояснением (set_unavailable / set_available)
 """
 
 import tkinter as tk
@@ -24,6 +27,7 @@ class StyledDropdown(ctk.CTkFrame):
         self._variable = variable or tk.StringVar()
         self._on_select = on_select
         self._popup = None
+        self._unavailable = False
 
         # Поле ввода + кнопка
         self._entry = ctk.CTkEntry(
@@ -47,6 +51,15 @@ class StyledDropdown(ctk.CTkFrame):
         )
         self._btn.pack(side=tk.RIGHT, padx=(2, 0))
 
+        # Плашка «выбирать нечего» — показывается вместо поля и кнопки
+        self._na_label = ctk.CTkLabel(
+            self, text="", anchor="w", height=28, corner_radius=6,
+            # светлая тема: чуть темнее подложки секции, иначе плашку не видно
+            fg_color=(color("ghost_hover")[0], color("ghost_bg")[1]),
+            text_color=color("text_muted"),
+            font=("Segoe UI", 12, "italic"),
+        )
+
         # Открытие по клику на entry — показываем все варианты
         self._entry.bind("<Button-1>", lambda e: self._show_popup(show_all=True))
         # Фильтрация по вводу
@@ -63,6 +76,46 @@ class StyledDropdown(ctk.CTkFrame):
     def set(self, value):
         self._variable.set(value)
 
+    # --- Шаг «не нужен» -------------------------------------------------
+
+    def set_unavailable(self, message):
+        """Выбирать нечего: поле прячется, вместо него серая плашка с текстом.
+
+        Значение сбрасывается, список вариантов очищается.
+        """
+        self._close_popup()
+        self._values = []
+        if self._variable.get():
+            self._variable.set("")
+        self._na_label.configure(text=f"   {message}")
+        if not self._unavailable:
+            self._entry.pack_forget()
+            self._btn.pack_forget()
+            self._na_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._unavailable = True
+
+    def set_available(self):
+        """Возвращает обычное поле выбора."""
+        if not self._unavailable:
+            return
+        self._na_label.pack_forget()
+        self._entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._btn.pack(side=tk.RIGHT, padx=(2, 0))
+        self._unavailable = False
+
+    @property
+    def values(self):
+        """Текущий список вариантов."""
+        return list(self._values)
+
+    @property
+    def unavailable(self):
+        return self._unavailable
+
+    @property
+    def unavailable_text(self):
+        return self._na_label.cget("text").strip() if self._unavailable else ""
+
     def get(self):
         return self._variable.get()
 
@@ -75,7 +128,7 @@ class StyledDropdown(ctk.CTkFrame):
     def _show_popup(self, show_all=False):
         if self._popup and self._popup.winfo_exists():
             return
-        if not self._values:
+        if not self._values or self._unavailable:
             return
 
         self._popup = tk.Toplevel(self)

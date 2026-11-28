@@ -2,31 +2,110 @@
 Диалог паттернов атак CAPEC для узла.
 
 Собирает CWE из CVE компонентов узла → находит связанные CAPEC.
+
+Уязвимости ищутся тем же единым поиском, что и в паспорте
+(database.vuln_lookup.lookup_component_vulns): по всем компонентам
+разложения узла, с отбором по уровню модели. Раньше окно брало сырые
+выборки по CPE только для железа и ПО — сотни CVE, большинство которых
+к узлу не относится, а протоколы не учитывались вовсе. Для каждого CAPEC
+показан наибольший V по Методике ФСТЭК среди CVE его слабостей (P — через
+is_internet_facing).
 """
 
+import queue
 import re
 import tkinter as tk
 from tkinter import ttk
 import customtkinter as ctk
 import threading
-from typing import List, Dict
+from typing import Dict, List, Set, Tuple
 
 from models.node import Node
 from database.cve_db import CVEDatabase
 from database.capec_db import CAPECDatabase
-from utils.cpe_utils import extract_cpe_components
-from utils.theme import center_window
+from database.vuln_lookup import (is_internet_facing, lookup_component_vulns,
+                                  vulnerable_share)
+
+# Типы компонентов, для которых ведётся поиск уязвимостей (как в паспорте)
+SEARCHED_TYPES = ("protocol", "hardware", "software", "peripheral", "subsystem")
+
+_CWE_NUM_RE = re.compile(r"\d{1,5}")
+
+
+def collect_capec_data(node, cve_db, capec_db, bdu_db=None,
+                       board=None) -> Tuple[List[Dict], int]:
+    """CAPEC узла: по CWE уязвимостей всех компонентов, с наибольшим V.
+
+    Returns:
+        (список CAPEC с ключами capec_id, name, name_ru, abstraction,
+        severity, likelihood, cwe_ids, cves, V, stage; число CWE)
+    """
+    from models.fstec_criticality import assess_component
+    from models.osi_decomposition import NodeDecomposition, level_code_for
+
+    decomp = NodeDecomposition(node)
+    internet = is_internet_facing(node, board)
+
+    found = []
+    for comp in decomp.get_all_components():
+        if comp.component_type not in SEARCHED_TYPES:
+            continue
+        result = lookup_component_vulns(
+            comp.name, comp.component_type, level_code_for(comp), node,
+            cve_db=cve_db, bdu_db=bdu_db)
+        found.append(result)
+    share = vulnerable_share(found)
+
+    # CWE → наибольший V и CVE с этой слабостью
+    cwe_info: Dict[int, Dict] = {}
+    for result in found:
+        if not result.cves:
+            continue
+        assessment = assess_component(node.type, result.cves, internet,
+                                      vulnerable_percent=share,
+                                      bdu_records=result.bdu_records)
+        per_cve = {p["cve_id"]: p["V"] for p in assessment.per_cve}
+        for cve in result.cves:
+            cve_id = cve.get("cve_id", "") or ""
+            for number in _CWE_NUM_RE.findall(str(cve.get("cwe_id", "") or "")):
+                info = cwe_info.setdefault(int(number), {"V": 0.0, "cves": set()})
+                info["V"] = max(info["V"], per_cve.get(cve_id, 0.0))
+                if cve_id and cve_id != "--":
+                    info["cves"].add(cve_id)
+
+    capec_data: List[Dict] = []
+    if cwe_info and capec_db is not None:
+        capec_data = capec_db.get_capecs_by_cwe_ids(set(cwe_info))
+        for entry in capec_data:
+            cves: Set[str] = set()
+            best = 0.0
+            for cwe in entry["cwe_ids"]:
+                info = cwe_info.get(int(cwe))
+                if info:
+                    cves |= info["cves"]
+                    best = max(best, info["V"])
+            entry["cves"] = sorted(cves)
+            entry["V"] = best
+            entry["stage"] = capec_db.get_bdu_stage(entry["capec_id"])
+    return capec_data, len(cwe_info)
 
 
 class CAPECDialog:
     """Окно паттернов атак CAPEC для узла."""
 
-    def __init__(self, parent, node: Node):
+    def __init__(self, parent, node: Node, board=None):
         self.parent = parent
         self.node = node
+        self.board = board
+        self._queue: "queue.Queue" = queue.Queue()
 
         self.db = CVEDatabase()
         self.capec_db = CAPECDatabase()
+        try:
+            from database.bdu_db import BDUDatabase
+            self.bdu_db = BDUDatabase()
+        except Exception:
+            self.bdu_db = None
 
         if not self.capec_db.available:
             from tkinter import messagebox
@@ -49,7 +128,15 @@ class CAPECDialog:
             self.dialog.geometry(f"{sw}x{sh}+0+0")
 
         self._show_loading()
-        self.dialog.after(100, self._load_async)
+        self._safe_after(100, self._load_async)
+
+    def _safe_after(self, delay: int, func) -> None:
+        """after() в обёртке: окно могли закрыть (Python 3.13 safe)."""
+        try:
+            if self.dialog.winfo_exists():
+                self.dialog.after(delay, func)
+        except Exception:
+            pass
 
     def _show_loading(self):
         self._loading_frame = ctk.CTkFrame(self.dialog)
@@ -61,84 +148,36 @@ class CAPECDialog:
         self._progress.set(0.2)
 
     def _load_async(self):
+        """Поиск в фоновом потоке; результат — через очередь (Python 3.13 safe)."""
+        q = self._queue
+
         def _thread():
             try:
-                # Собираем CWE из CVE компонентов узла
-                cwe_ids = set()
-                components = []
-
-                for item in self.node.properties.get("hardware", []):
-                    components.append(item)
-                for item in self.node.properties.get("software", []):
-                    components.append(item)
-
-                for comp in components:
-                    # Убираем префикс "Процессор: ", CPE-суффикс "||...", trailing дефисы
-                    clean = comp.split(":", 1)[-1].strip() if ":" in comp else comp
-                    clean = clean.split("||")[0].strip().rstrip("- ").strip()
-
-                    # 1. Ищем в cpe_display_map
-                    vendor, product, version = "", "", ""
-                    try:
-                        cur = self.db._connection.cursor()
-                        cur.execute("SELECT vendor, product, version FROM cpe_display_map WHERE display_name = ?", (clean,))
-                        row = cur.fetchone()
-                        if row:
-                            vendor, product, version = row[0], row[1], row[2]
-                    except Exception:
-                        pass
-
-                    # 2. Fallback на парсер
-                    if not vendor:
-                        cpe = extract_cpe_components(clean)
-                        vendor = cpe.get("vendor", "")
-                        product = cpe.get("product", "")
-                        version = cpe.get("version", "")
-
-                    if not vendor:
-                        continue
-
-                    # Ищем CVE (точный поиск)
-                    cves = self.db.get_cves_exact(vendor, product, version)
-                    if not cves and version:
-                        cves = self.db.get_cves_exact(vendor, product)
-
-                    # Извлекаем CWE из CVE
-                    for cve in cves:
-                        cwe_str = cve.get("cwe_id", "")
-                        if cwe_str:
-                            for part in str(cwe_str).split(","):
-                                m = re.search(r'(\d+)', part.strip())
-                                if m:
-                                    cwe_ids.add(int(m.group(1)))
-
-                # Ищем CAPEC по CWE
-                capec_data = []
-                if cwe_ids:
-                    capec_data = self.capec_db.get_capecs_by_cwe_ids(cwe_ids)
-
-                def _finish():
-                    try:
-                        if self.dialog.winfo_exists():
-                            self._loading_frame.destroy()
-                            self._build_ui(capec_data, len(cwe_ids))
-                    except Exception:
-                        pass
-
-                self.dialog.after(0, _finish)
-
-            except Exception as e:
-                def _err():
-                    try:
-                        if self.dialog.winfo_exists():
-                            self._loading_frame.destroy()
-                            ctk.CTkLabel(self.dialog, text=f"Ошибка: {e}",
-                                          text_color="red").pack(pady=20)
-                    except Exception:
-                        pass
-                self.dialog.after(0, _err)
+                q.put(("done",) + collect_capec_data(
+                    self.node, self.db, self.capec_db, self.bdu_db, self.board))
+            except Exception as e:      # noqa: BLE001 — показываем пользователю
+                q.put(("error", str(e)))
 
         threading.Thread(target=_thread, daemon=True).start()
+        self._poll()
+
+    def _poll(self):
+        try:
+            message = self._queue.get_nowait()
+        except queue.Empty:
+            self._safe_after(100, self._poll)
+            return
+        try:
+            if not self.dialog.winfo_exists():
+                return
+            self._loading_frame.destroy()
+            if message[0] == "done":
+                self._build_ui(message[1], message[2])
+            else:
+                ctk.CTkLabel(self.dialog, text=f"Ошибка: {message[1]}",
+                             text_color="red").pack(pady=20)
+        except Exception:
+            pass
 
     def _build_ui(self, capec_data: List[Dict], cwe_count: int):
         from utils.theme import color
@@ -191,7 +230,8 @@ class CAPECDialog:
                         font=('Segoe UI', 10, 'bold'))
 
         columns = ("CAPEC ID", "Название атаки", "Уровень", "Серьёзность",
-                   "Вероятность", "Связанные CWE")
+                   "Вероятность", "Связанные CWE", "CVE узла", "Наибольший V",
+                   "Этап ККА")
 
         tree = ttk.Treeview(table_container, columns=columns, show="headings",
                              height=20, selectmode="browse", style="Capec.Treeview")
@@ -201,7 +241,10 @@ class CAPECDialog:
         tree.column("Уровень", width=100, minwidth=30, anchor='center')
         tree.column("Серьёзность", width=110, minwidth=30, anchor='center')
         tree.column("Вероятность", width=110, minwidth=30, anchor='center')
-        tree.column("Связанные CWE", width=250, minwidth=30, anchor='w')
+        tree.column("Связанные CWE", width=200, minwidth=30, anchor='w')
+        tree.column("CVE узла", width=220, minwidth=30, anchor='w')
+        tree.column("Наибольший V", width=110, minwidth=30, anchor='center')
+        tree.column("Этап ККА", width=320, minwidth=30, anchor='w')
 
         vsb = ttk.Scrollbar(table_container, orient="vertical", command=tree.yview)
         hsb = ttk.Scrollbar(table_container, orient="horizontal", command=tree.xview)
@@ -250,6 +293,11 @@ class CAPECDialog:
                     return _sev_order.get(val, 7)
                 elif col_name == "Связанные CWE":
                     return val.count("CWE-")
+                elif col_name == "Наибольший V":
+                    try:
+                        return float(val.replace(",", "."))
+                    except ValueError:
+                        return -1.0
                 return val.lower()
 
             data.sort(key=key_fn, reverse=not ascending)
@@ -291,12 +339,17 @@ class CAPECDialog:
         # --- Заполнение данными ---
         if not capec_data:
             tree.insert("", tk.END, values=(
-                "—", "Паттерны атак не найдены", "—", "—", "—", "—"))
+                "—", "Паттерны атак не найдены") + ("—",) * (len(columns) - 2))
         else:
+            # Сначала самые критичные для узла
+            capec_data = sorted(capec_data, key=lambda e: -float(e.get("V", 0.0) or 0.0))
             for entry in capec_data:
                 cwe_str = ", ".join(f"CWE-{c}" for c in entry["cwe_ids"])
                 tag = severity_tags.get(entry["severity"], "")
                 name = entry.get("name_ru") or entry["name"]
+                cves = entry.get("cves", [])
+                cve_str = ", ".join(cves[:3]) + (f" и ещё {len(cves) - 3}" if len(cves) > 3 else "")
+                v = entry.get("V", 0.0) or 0.0
 
                 tree.insert("", tk.END, values=(
                     f"CAPEC-{entry['capec_id']}",
@@ -305,4 +358,7 @@ class CAPECDialog:
                     entry["severity"] or "—",
                     entry["likelihood"] or "—",
                     cwe_str,
+                    cve_str or "—",
+                    f"{v:.2f}".replace(".", ",") if v else "—",
+                    entry.get("stage", "--"),
                 ), tags=(tag,) if tag else ())

@@ -9,6 +9,7 @@
 import tkinter as tk
 from tkinter import ttk, messagebox
 import customtkinter as ctk
+import queue
 import threading
 from typing import Optional, List, Dict, Any
 
@@ -22,6 +23,8 @@ from utils.generators import uid, generate_test_ip, generate_test_mac, generate_
 
 class VMManagementDialog:
     """Главное окно для управления виртуальными машинами на сервере."""
+
+    TREE_STYLE = "VMList.Treeview"
 
     def __init__(self, parent, server_node: Node):
         self.parent = parent
@@ -85,20 +88,27 @@ class VMManagementDialog:
 
         columns = ("Имя ВМ", "ОС", "Кол-во портов", "ПО")
 
+        # Собственный именованный стиль: глобальный «Treeview» не трогаем,
+        # высота строки — в масштабе экрана (при 200 % строки иначе обрезаны)
+        from utils.theme import sp
         style = ttk.Style()
+        style.theme_use("clam")
         if ctk.get_appearance_mode() == "Dark":
-            style.theme_use("clam")
-            style.configure("Treeview", background="#2b2b2b", foreground="white", fieldbackground="#2b2b2b")
-            style.configure("Treeview.Heading", background="#3b3b3b", foreground="white")
+            style.configure(self.TREE_STYLE, background="#2b2b2b", foreground="white",
+                            fieldbackground="#2b2b2b", font=("Segoe UI", 10), rowheight=sp(26))
+            style.configure(f"{self.TREE_STYLE}.Heading", background="#3b3b3b", foreground="white",
+                            font=("Segoe UI", 10, "bold"))
         else:
-            style.theme_use("clam")
-            style.configure("Treeview", background="white", foreground="black", fieldbackground="white")
-            style.configure("Treeview.Heading", background="#f0f0f0", foreground="black")
+            style.configure(self.TREE_STYLE, background="white", foreground="black",
+                            fieldbackground="white", font=("Segoe UI", 10), rowheight=sp(26))
+            style.configure(f"{self.TREE_STYLE}.Heading", background="#f0f0f0", foreground="black",
+                            font=("Segoe UI", 10, "bold"))
 
         vsb = ttk.Scrollbar(table_frame, orient="vertical")
         vsb.pack(side=tk.RIGHT, fill=tk.Y)
 
-        self.tree = ttk.Treeview(table_frame, columns=columns, show="headings", yscrollcommand=vsb.set, height=20)
+        self.tree = ttk.Treeview(table_frame, columns=columns, show="headings", yscrollcommand=vsb.set,
+                                 height=20, style=self.TREE_STYLE)
         vsb.config(command=self.tree.yview)
 
         col_widths = [200, 250, 100, 200]
@@ -252,13 +262,37 @@ class VMCreationDialog:
                 pass
 
     def load_data_async(self):
+        # Фоновый поток не трогает виджеты: всё, что надо сделать в окне,
+        # он кладёт в очередь, а главный поток забирает её через after()
+        # (правило Python 3.13: Tk только из главного потока)
+        ui_queue: "queue.Queue" = queue.Queue()
+
+        def post(action):
+            ui_queue.put(action)
+
+        def drain():
+            try:
+                while True:
+                    action = ui_queue.get_nowait()
+                    try:
+                        action()
+                    except Exception:      # noqa: BLE001 — окно могли закрыть
+                        pass
+            except queue.Empty:
+                pass
+            try:
+                if thread.is_alive() or not ui_queue.empty():
+                    self.dialog.after(50, drain)
+            except Exception:      # noqa: BLE001 — окно уже закрыто
+                pass
+
         def load_thread():
             try:
-                self.dialog.after(0, lambda: self.status_label.configure(text="Подключение к БД..."))
+                post(lambda: self.status_label.configure(text="Подключение к БД..."))
                 self.db = CVEDatabase()
 
-                self.dialog.after(0, lambda: self.progress.set(0.3))
-                self.dialog.after(0, lambda: self.status_label.configure(text="Загрузка операционных систем..."))
+                post(lambda: self.progress.set(0.3))
+                post(lambda: self.status_label.configure(text="Загрузка операционных систем..."))
 
                 # Загружаем данные через кэш
                 def load_server_os():
@@ -275,13 +309,13 @@ class VMCreationDialog:
 
                 self.cached_data["server_os"] = self.cache.get("vm_server_os", load_server_os)
 
-                self.dialog.after(0, lambda: self.progress.set(0.6))
-                self.dialog.after(0, lambda: self.status_label.configure(text="Загрузка Windows Server..."))
+                post(lambda: self.progress.set(0.6))
+                post(lambda: self.status_label.configure(text="Загрузка Windows Server..."))
 
                 self.cached_data["windows_server"] = self.cache.get("vm_windows_server", load_windows_server)
 
-                self.dialog.after(0, lambda: self.progress.set(0.8))
-                self.dialog.after(0, lambda: self.status_label.configure(text="Загрузка Linux..."))
+                post(lambda: self.progress.set(0.8))
+                post(lambda: self.status_label.configure(text="Загрузка Linux..."))
 
                 self.cached_data["linux_server"] = self.cache.get("vm_linux_server", load_linux_server)
                 self.cached_data["app_software"] = self.cache.get("vm_app_software", load_app_software)
@@ -299,14 +333,18 @@ class VMCreationDialog:
                         seen.add(item)
                         self.cached_data["all_os"].append(item)
 
-                self.dialog.after(0, lambda: self.progress.set(1.0))
-                self.dialog.after(0, self.finish_loading)
+                post(lambda: self.progress.set(1.0))
+                post(self.finish_loading)
 
             except Exception as e:
-                self.dialog.after(0, lambda: self.show_load_error(str(e)))
+                post(lambda: self.show_load_error(str(e)))
 
         thread = threading.Thread(target=load_thread, daemon=True)
         thread.start()
+        try:
+            self.dialog.after(50, drain)
+        except Exception:      # noqa: BLE001
+            pass
 
     def finish_loading(self):
         self.loading_active = False
@@ -647,14 +685,34 @@ class VMCreationDialog:
     def _get_canvas_bg_color(self):
         return "#2b2b2b" if ctk.get_appearance_mode() == "Dark" else "#ffffff"
 
-    def display_ports(self):
+    def _ports_from_vars(self) -> List[Dict]:
+        """Текущие интерфейсы с тем, что пользователь уже ввёл (в порядке на экране)."""
+        ports = []
+        for port_id, vars_dict in self.port_vars.items():
+            ports.append({
+                "port_id": port_id,
+                "name": vars_dict["name"],
+                "mac_address": vars_dict["mac"].get(),
+                "ip_address": vars_dict["ip"].get(),
+                "subnet_mask": vars_dict["mask"].get(),
+            })
+        return ports
+
+    def display_ports(self, ports: Optional[List[Dict]] = None):
+        """Перерисовывает список интерфейсов.
+
+        ports=None — первая отрисовка: интерфейсы редактируемой ВМ (или один
+        пустой). Иначе — переданный список: так удаление интерфейса не теряет
+        введённые значения и не возвращает удалённый интерфейс ВМ.
+        """
         for widget in self.ports_list_frame.winfo_children():
             widget.destroy()
         self.port_vars = {}
 
-        ports = self.vm.ports.copy() if self.vm and self.vm.ports else []
-        if not ports:
-            ports = [self.create_default_vm_port(1)]
+        if ports is None:
+            ports = [dict(p) for p in self.vm.ports] if self.vm and self.vm.ports else []
+            if not ports:
+                ports = [self.create_default_vm_port(1)]
 
         for port in ports:
             self.create_port_widget(port)
@@ -711,8 +769,8 @@ class VMCreationDialog:
 
     def remove_vm_port(self, port_id: str):
         if port_id in self.port_vars:
-            del self.port_vars[port_id]
-            self.display_ports()
+            remaining = [p for p in self._ports_from_vars() if p["port_id"] != port_id]
+            self.display_ports(remaining)
 
     def fill_test_data(self):
         for vars_dict in self.port_vars.values():
